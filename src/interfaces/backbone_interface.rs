@@ -266,6 +266,8 @@ impl BackboneInterface {
                         announce_rate_target: spawned_guard.base.announce_rate_target,
                         announce_rate_grace: spawned_guard.base.announce_rate_grace,
                         announce_rate_penalty: spawned_guard.base.announce_rate_penalty,
+                        announces_from_internal: Some(spawned_guard.base.announces_from_internal),
+                        announces_to_internal: spawned_guard.base.announces_to_internal,
                         ..Default::default()
                     }
                 };

@@ -179,6 +179,7 @@ struct ReticulumFlags {
     discover_interfaces: bool,
     autoconnect_discovered_interfaces: usize,
     autoconnect_interface_mode: Option<InterfaceMode>,
+    autoconnect_announces_to_internal: Option<bool>,
     required_discovery_value: Option<u32>,
     publish_blackhole: bool,
     blackhole_sources: Vec<Vec<u8>>,
@@ -198,6 +199,7 @@ impl Default for ReticulumFlags {
             discover_interfaces: false,
             autoconnect_discovered_interfaces: 0,
             autoconnect_interface_mode: None,
+            autoconnect_announces_to_internal: None,
             required_discovery_value: None,
             publish_blackhole: false,
             blackhole_sources: Vec::new(),
@@ -1214,10 +1216,6 @@ impl Reticulum {
                 }
             }
 
-            // The reference also takes "internal", a mode this port lacks,
-            // and autoconnect_interface_gravity and
-            // autoconnect_announces_to_internal, which set interface
-            // properties this port does not have.
             if let Some(value) = reticulum.get("autoconnect_interface_mode") {
                 let mode = match value.to_lowercase().as_str() {
                     "full" => Some(InterfaceMode::Full),
@@ -1226,10 +1224,16 @@ impl Reticulum {
                     "roaming" => Some(InterfaceMode::Roaming),
                     "boundary" => Some(InterfaceMode::Boundary),
                     "gateway" | "gw" => Some(InterfaceMode::Gateway),
+                    "internal" => Some(InterfaceMode::Internal),
                     _ => None,
                 };
                 if mode.is_some() {
                     FLAGS.lock().unwrap().autoconnect_interface_mode = mode;
+                }
+            }
+            if let Some(value) = reticulum.get_bool("autoconnect_announces_to_internal") {
+                if value {
+                    FLAGS.lock().unwrap().autoconnect_announces_to_internal = Some(true);
                 }
             }
 
@@ -1571,6 +1575,8 @@ impl Reticulum {
         base.ifac_netkey = stub.ifac_netkey.clone();
         base.ifac_key = stub.ifac_key.clone();
         base.ifac_signature = stub.ifac_signature.clone();
+        base.announces_from_internal = stub.announces_from_internal.unwrap_or(true);
+        base.announces_to_internal = stub.announces_to_internal;
         base.hop_limiter = stub.hop_limiter;
         base.destination_cost = stub.destination_cost;
         base.pr_cost = stub.pr_cost;
@@ -1853,6 +1859,8 @@ impl Reticulum {
                 .map(|s| s.to_string());
             let (ifac_key, ifac_signature) = derive_ifac_material(ifac_netname.as_deref(), ifac_netkey.as_deref());
 
+            let announces_from_internal = config.get_bool("announces_from_internal");
+            let announces_to_internal = config.get_bool("announces_to_internal");
             let hop_limiter = config
                 .get_int("hop_limiter")
                 .map(|v| v.clamp(0, crate::transport::PATHFINDER_M as i64) as u8);
@@ -1932,6 +1940,8 @@ impl Reticulum {
             stub_config.ifac_netkey = ifac_netkey;
             stub_config.ifac_key = ifac_key;
             stub_config.ifac_signature = ifac_signature;
+            stub_config.announces_from_internal = announces_from_internal;
+            stub_config.announces_to_internal = announces_to_internal;
             stub_config.hop_limiter = hop_limiter;
             stub_config.destination_cost = destination_cost;
             stub_config.pr_cost = pr_cost;
@@ -2602,6 +2612,10 @@ pub fn max_autoconnected_interfaces() -> usize {
     FLAGS.lock().unwrap().autoconnect_discovered_interfaces
 }
 
+pub fn autoconnect_announces_to_internal() -> Option<bool> {
+    FLAGS.lock().unwrap().autoconnect_announces_to_internal
+}
+
 pub fn autoconnect_interface_mode() -> Option<InterfaceMode> {
     FLAGS.lock().unwrap().autoconnect_interface_mode
 }
@@ -2701,11 +2715,12 @@ fn parse_interface_mode(config: &ConfigSection, interface_type: &str, ignore_war
         "roaming" => InterfaceMode::Roaming,
         "boundary" => InterfaceMode::Boundary,
         "gateway" | "gw" => InterfaceMode::Gateway,
+        "internal" => InterfaceMode::Internal,
         _ => InterfaceMode::Full,
     };
 
     let discoverable = config.get_bool("discoverable").unwrap_or(false);
-    if discoverable && !matches!(mode, InterfaceMode::Gateway | InterfaceMode::AccessPoint) {
+    if discoverable && !matches!(mode, InterfaceMode::Gateway | InterfaceMode::AccessPoint | InterfaceMode::Internal) {
         if interface_type == "RNodeInterface" || interface_type == "RNodeMultiInterface" {
             mode = InterfaceMode::AccessPoint;
         } else {
@@ -2733,6 +2748,7 @@ pub(crate) fn interface_mode_to_stub(mode: InterfaceMode) -> u8 {
         InterfaceMode::Roaming => crate::transport::InterfaceStub::MODE_ROAMING,
         InterfaceMode::Boundary => crate::transport::InterfaceStub::MODE_BOUNDARY,
         InterfaceMode::Gateway => crate::transport::InterfaceStub::MODE_GATEWAY,
+        InterfaceMode::Internal => crate::transport::InterfaceStub::MODE_INTERNAL,
     }
 }
 

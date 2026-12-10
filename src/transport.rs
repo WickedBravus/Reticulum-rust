@@ -345,6 +345,10 @@ pub struct InterfaceStub {
     pub tunnel_id: Option<Vec<u8>>,
     pub parent_is_local_shared: bool,
     pub is_connected_to_shared_instance: bool,
+    /// RNS 1.3.9+/1.6.2 MODE_INTERNAL announce-propagation flags
+    /// (`None` for `announces_from_internal` defaults to `true`, matching Python RNS).
+    pub announces_from_internal: Option<bool>,
+    pub announces_to_internal: Option<bool>,
     /// RNS 1.6.2 per-interface hop limiter, stamp costs, and violation counters.
     pub hop_limiter: Option<u8>,
     pub destination_cost: Option<f64>,
@@ -433,6 +437,7 @@ impl InterfaceStub {
     pub const MODE_ROAMING: u8 = 0x04;
     pub const MODE_BOUNDARY: u8 = 0x05;
     pub const MODE_GATEWAY: u8 = 0x06;
+    pub const MODE_INTERNAL: u8 = 0x07;
 
     pub fn get_hash(&self) -> Vec<u8> {
         crate::identity::full_hash(self.name.as_bytes())[..crate::reticulum::TRUNCATED_HASHLENGTH / 8].to_vec()
@@ -567,6 +572,9 @@ pub struct InterfaceStubConfig {
     pub ifac_netkey: Option<String>,
     pub ifac_key: Option<Vec<u8>>,
     pub ifac_signature: Option<Vec<u8>>,
+    /// RNS 1.3.9+/1.6.2 MODE_INTERNAL announce-propagation flags.
+    pub announces_from_internal: Option<bool>,
+    pub announces_to_internal: Option<bool>,
     /// RNS 1.6.2 per-interface hop limiter and stamp costs.
     pub hop_limiter: Option<u8>,
     pub destination_cost: Option<f64>,
@@ -2103,6 +2111,8 @@ impl Transport {
         iface.ifac_netkey = config.ifac_netkey;
         iface.ifac_key = config.ifac_key;
         iface.ifac_signature = config.ifac_signature;
+        iface.announces_from_internal = config.announces_from_internal;
+        iface.announces_to_internal = config.announces_to_internal;
         iface.hop_limiter = config.hop_limiter;
         iface.destination_cost = config.destination_cost;
         iface.pr_cost = config.pr_cost;
@@ -3222,6 +3232,7 @@ impl Transport {
                         InterfaceStub::MODE_ACCESS_POINT
                             | InterfaceStub::MODE_GATEWAY
                             | InterfaceStub::MODE_ROAMING
+                            | InterfaceStub::MODE_INTERNAL
                     ) {
                         should_search_for_unknown = true;
                     }
@@ -5290,11 +5301,17 @@ impl Transport {
                 .as_ref()
                 .map(|(dest, _)| state.destinations.iter().any(|d| &d.hash == dest))
                 .unwrap_or(false);
-            // Mode of the interface this announce's path arrived on.
-            let announce_from_mode: Option<u8> = announce_wire.as_ref().and_then(|(dest, _)| {
+            // Mode and `announces_to_internal` of the interface this announce's path arrived on.
+            let announce_from_info: Option<(u8, Option<bool>)> = announce_wire.as_ref().and_then(|(dest, _)| {
                 let name = Self::next_hop_interface_locked(&state, dest)?;
-                state.interfaces.iter().find(|i| i.name == name).map(|i| i.mode)
+                state
+                    .interfaces
+                    .iter()
+                    .find(|i| i.name == name)
+                    .map(|i| (i.mode, i.announces_to_internal))
             });
+            let announce_from_mode: Option<u8> = announce_from_info.map(|(m, _)| m);
+            let announce_from_to_internal: Option<bool> = announce_from_info.and_then(|(_, ati)| ati);
 
             for interface in &mut state.interfaces {
                 // interface.OUT gate (Python Transport.outbound ~line 982):
@@ -5372,30 +5389,54 @@ impl Transport {
                     // == None`: which interfaces an untargeted announce may leave
                     // on, and how much of each it may use.
                     if untargeted_announce && should_transmit {
-                        match interface.mode {
-                            InterfaceStub::MODE_ACCESS_POINT => should_transmit = false,
-                            // Roaming and boundary interfaces carry our own
-                            // destinations, and otherwise only announces whose
-                            // path did not itself arrive over a roaming (or, for
-                            // roaming, a boundary) interface.
-                            InterfaceStub::MODE_ROAMING if !announce_is_local_destination => {
-                                should_transmit = !matches!(
-                                    announce_from_mode,
-                                    None | Some(InterfaceStub::MODE_ROAMING) | Some(InterfaceStub::MODE_BOUNDARY)
-                                );
-                            }
-                            InterfaceStub::MODE_BOUNDARY if !announce_is_local_destination => {
-                                should_transmit = !matches!(announce_from_mode, None | Some(InterfaceStub::MODE_ROAMING));
-                            }
-                            InterfaceStub::MODE_ROAMING | InterfaceStub::MODE_BOUNDARY => {}
-                            // "Announces originating locally are always allowed,
-                            // and do not conform to bandwidth caps." Everything
-                            // else — every rebroadcast — is held to the cap, and
-                            // waits in the interface's queue when it is over it.
-                            _ => {
-                                if packet.hops > 0 {
-                                    if let Some((ref dest, emitted)) = announce_wire {
-                                        should_transmit = interface.admit_announce(dest, packet.hops, emitted, &packet.raw, outbound_time);
+                        // RNS/Transport.py:1774: block rebroadcasting announces arriving from a
+                        // MODE_INTERNAL interface onto any outbound interface that explicitly
+                        // sets `announces_from_internal = False`.
+                        if !announce_is_local_destination
+                            && interface.announces_from_internal == Some(false)
+                            && announce_from_mode == Some(InterfaceStub::MODE_INTERNAL)
+                        {
+                            should_transmit = false;
+                        } else {
+                            match interface.mode {
+                                InterfaceStub::MODE_ACCESS_POINT => should_transmit = false,
+                                // RNS/Transport.py:1782-1790: MODE_INTERNAL interfaces carry local
+                                // destinations, internal<->internal, full->internal, and
+                                // boundary->internal ONLY when the ingress interface sets
+                                // `announces_to_internal = True`.
+                                InterfaceStub::MODE_INTERNAL if !announce_is_local_destination => {
+                                    if announce_from_mode.is_none() {
+                                        should_transmit = false;
+                                    } else if announce_from_to_internal == Some(true) {
+                                        // Explicit override allows boundary -> internal
+                                    } else if announce_from_mode == Some(InterfaceStub::MODE_BOUNDARY) {
+                                        should_transmit = false;
+                                    }
+                                }
+                                InterfaceStub::MODE_INTERNAL => {}
+                                // Roaming and boundary interfaces carry our own
+                                // destinations, and otherwise only announces whose
+                                // path did not itself arrive over a roaming (or, for
+                                // roaming, a boundary) interface.
+                                InterfaceStub::MODE_ROAMING if !announce_is_local_destination => {
+                                    should_transmit = !matches!(
+                                        announce_from_mode,
+                                        None | Some(InterfaceStub::MODE_ROAMING) | Some(InterfaceStub::MODE_BOUNDARY)
+                                    );
+                                }
+                                InterfaceStub::MODE_BOUNDARY if !announce_is_local_destination => {
+                                    should_transmit = !matches!(announce_from_mode, None | Some(InterfaceStub::MODE_ROAMING));
+                                }
+                                InterfaceStub::MODE_ROAMING | InterfaceStub::MODE_BOUNDARY => {}
+                                // "Announces originating locally are always allowed,
+                                // and do not conform to bandwidth caps." Everything
+                                // else — every rebroadcast — is held to the cap, and
+                                // waits in the interface's queue when it is over it.
+                                _ => {
+                                    if packet.hops > 0 {
+                                        if let Some((ref dest, emitted)) = announce_wire {
+                                            should_transmit = interface.admit_announce(dest, packet.hops, emitted, &packet.raw, outbound_time);
+                                        }
                                     }
                                 }
                             }
@@ -13463,6 +13504,16 @@ pub(crate) mod tests {
         cap_window_closed: bool,
         modes: Option<(u8, u8)>,
     ) -> RebroadcastOutcome {
+        announce_rebroadcast_scenario_full(transport_enabled, source_is_local_client, cap_window_closed, modes, (None, None))
+    }
+
+    fn announce_rebroadcast_scenario_full(
+        transport_enabled: bool,
+        source_is_local_client: bool,
+        cap_window_closed: bool,
+        modes: Option<(u8, u8)>,
+        internal_flags: (Option<bool>, Option<bool>),
+    ) -> RebroadcastOutcome {
         let _restore = ReceiptStateRestore::new();
         let _ifaces_restore = InterfacesRestore::new();
 
@@ -13489,8 +13540,12 @@ pub(crate) mod tests {
         }
         if let Some((source_mode, wan_mode)) = modes {
             let mut state = TRANSPORT.lock().unwrap();
-            state.interfaces.iter_mut().find(|i| i.name == src_iface).unwrap().mode = source_mode;
-            state.interfaces.iter_mut().find(|i| i.name == online_wan).unwrap().mode = wan_mode;
+            let src_if = state.interfaces.iter_mut().find(|i| i.name == src_iface).unwrap();
+            src_if.mode = source_mode;
+            src_if.announces_to_internal = internal_flags.0;
+            let wan_if = state.interfaces.iter_mut().find(|i| i.name == online_wan).unwrap();
+            wan_if.mode = wan_mode;
+            wan_if.announces_from_internal = internal_flags.1;
         }
         if cap_window_closed {
             // A slow interface that has just spent its announce budget.
@@ -13732,6 +13787,13 @@ pub(crate) mod tests {
                 (I::MODE_FULL, I::MODE_BOUNDARY, true),
                 (I::MODE_ROAMING, I::MODE_BOUNDARY, false),
                 (I::MODE_BOUNDARY, I::MODE_BOUNDARY, true),
+                // RNS 1.3.9+/1.6.2 MODE_INTERNAL matrix
+                (I::MODE_BOUNDARY, I::MODE_INTERNAL, false),
+                (I::MODE_INTERNAL, I::MODE_INTERNAL, true),
+                (I::MODE_INTERNAL, I::MODE_BOUNDARY, true),
+                (I::MODE_INTERNAL, I::MODE_FULL, true),
+                (I::MODE_FULL, I::MODE_INTERNAL, true),
+                (I::MODE_ROAMING, I::MODE_INTERNAL, true),
             ];
             for (from, to, allowed) in cases {
                 let outcome = announce_rebroadcast_scenario_with(true, false, false, Some((from, to)));
@@ -13742,6 +13804,37 @@ pub(crate) mod tests {
             }
         }
 
+        #[test]
+        fn internal_mode_override_flags_match_rns_162() {
+            let _test_guard = TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+            use InterfaceStub as I;
+
+            // boundary -> internal: blocked by default
+            assert_eq!(
+                announce_rebroadcast_scenario_full(true, false, false, Some((I::MODE_BOUNDARY, I::MODE_INTERNAL)), (None, None)).online_after_jobs,
+                0
+            );
+            // boundary(announces_to_internal=true) -> internal: allowed
+            assert_eq!(
+                announce_rebroadcast_scenario_full(true, false, false, Some((I::MODE_BOUNDARY, I::MODE_INTERNAL)), (Some(true), None)).online_after_jobs,
+                1
+            );
+            // internal -> boundary: allowed by default
+            assert_eq!(
+                announce_rebroadcast_scenario_full(true, false, false, Some((I::MODE_INTERNAL, I::MODE_BOUNDARY)), (None, None)).online_after_jobs,
+                1
+            );
+            // internal -> boundary(announces_from_internal=false): blocked
+            assert_eq!(
+                announce_rebroadcast_scenario_full(true, false, false, Some((I::MODE_INTERNAL, I::MODE_BOUNDARY)), (None, Some(false))).online_after_jobs,
+                0
+            );
+            // internal -> internal: allowed
+            assert_eq!(
+                announce_rebroadcast_scenario_full(true, false, false, Some((I::MODE_INTERNAL, I::MODE_INTERNAL)), (None, None)).online_after_jobs,
+                1
+            );
+        }
         #[test]
         fn rebroadcast_over_the_cap_waits_in_the_queue_and_leaves_when_the_window_reopens() {
             let _test_guard = TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());

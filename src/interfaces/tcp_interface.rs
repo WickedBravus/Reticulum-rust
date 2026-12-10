@@ -1669,6 +1669,8 @@ struct SpawnConfig {
     ifac_netkey: Option<String>,
     ifac_key: Option<Vec<u8>>,
     ifac_signature: Option<Vec<u8>>,
+    announces_from_internal: bool,
+    announces_to_internal: Option<bool>,
 }
 
 impl SpawnConfig {
@@ -1708,6 +1710,8 @@ impl SpawnConfig {
             ifac_netkey: base.ifac_netkey.clone(),
             ifac_key: base.ifac_key.clone(),
             ifac_signature: base.ifac_signature.clone(),
+            announces_from_internal: base.announces_from_internal,
+            announces_to_internal: base.announces_to_internal,
         }
     }
 
@@ -1746,6 +1750,8 @@ impl SpawnConfig {
         base.ifac_netkey = self.ifac_netkey.clone();
         base.ifac_key = self.ifac_key.clone();
         base.ifac_signature = self.ifac_signature.clone();
+        base.announces_from_internal = self.announces_from_internal;
+        base.announces_to_internal = self.announces_to_internal;
     }
 }
 
@@ -1757,6 +1763,7 @@ fn mode_to_u8(mode: InterfaceMode) -> u8 {
         InterfaceMode::Roaming => 0x04,
         InterfaceMode::Boundary => 0x05,
         InterfaceMode::Gateway => 0x06,
+        InterfaceMode::Internal => 0x07,
     }
 }
 
@@ -1898,12 +1905,18 @@ impl TcpServerInterface {
                     // A listener that should discover paths for its peers
                     // says so with `interface_mode = gateway`.
                     {
+                        let (afi, ati) = {
+                            let sc = spawn_config.lock().unwrap();
+                            (sc.announces_from_internal, sc.announces_to_internal)
+                        };
                         let mut stub_config = crate::transport::InterfaceStubConfig::default();
                         stub_config.name = iface_name.clone();
                         stub_config.mode = client_mode;
                         stub_config.out = true;
                         stub_config.online = Some(true);
                         stub_config.announce_cap = Some(crate::reticulum::ANNOUNCE_CAP / 100.0);
+                        stub_config.announces_from_internal = Some(afi);
+                        stub_config.announces_to_internal = ati;
                         crate::transport::Transport::register_interface_stub_config(stub_config);
                     }
 

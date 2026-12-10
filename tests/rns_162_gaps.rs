@@ -349,3 +349,19 @@ print("PY_RPC_INTEROP_OK")
     );
     assert!(String::from_utf8_lossy(&out.stdout).contains("PY_RPC_INTEROP_OK"));
 }
+
+#[test]
+fn mode_internal_config_and_flags_parity() {
+    use reticulum_rust::interfaces::interface::InterfaceMode;
+    use reticulum_rust::transport::InterfaceStub;
+
+    assert_eq!(InterfaceMode::Internal as u8, 0x07);
+    assert_eq!(InterfaceStub::MODE_INTERNAL, 0x07);
+    assert!(InterfaceMode::Internal.should_discover_paths());
+
+    // Default InterfaceStub must keep announces_from_internal = None (defaults to true)
+    // and announces_to_internal = None.
+    let stub = InterfaceStub::default();
+    assert_eq!(stub.announces_from_internal, None);
+    assert_eq!(stub.announces_to_internal, None);
+}

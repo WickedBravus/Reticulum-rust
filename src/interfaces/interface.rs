@@ -17,6 +17,7 @@ pub enum InterfaceMode {
     Roaming = 0x04,
     Boundary = 0x05,
     Gateway = 0x06,
+    Internal = 0x07,
 }
 
 impl InterfaceMode {
@@ -24,7 +25,10 @@ impl InterfaceMode {
     pub fn should_discover_paths(&self) -> bool {
         matches!(
             self,
-            InterfaceMode::AccessPoint | InterfaceMode::Gateway | InterfaceMode::Roaming
+            InterfaceMode::AccessPoint
+                | InterfaceMode::Gateway
+                | InterfaceMode::Roaming
+                | InterfaceMode::Internal
         )
     }
 }
@@ -119,6 +123,8 @@ pub struct Interface {
     pub discovery_modulation: Option<String>,
 
     // RNS 1.6.2 per-interface stamp costs, hop limiter, and violation counters
+    pub announces_from_internal: bool,
+    pub announces_to_internal: Option<bool>,
     pub hop_limiter: Option<u8>,
     pub destination_cost: Option<f64>,
     pub pr_cost: Option<f64>,
@@ -219,6 +225,8 @@ impl Interface {
             discovery_frequency: None,
             discovery_bandwidth: None,
             discovery_modulation: None,
+            announces_from_internal: true,
+            announces_to_internal: None,
             hop_limiter: None,
             destination_cost: None,
             pr_cost: None,
