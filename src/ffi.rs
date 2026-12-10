@@ -1153,6 +1153,7 @@ impl ResponseWait {
         }
     }
 
+    #[cfg(test)]
     fn violations(&self) -> Vec<String> {
         self.lock().violations.clone()
     }
