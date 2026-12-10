@@ -127,6 +127,7 @@ pub struct SharedStampState {
 	pub link_cost: Option<f64>,
 	pub announce_timebase: u64,
 	pub timebase_deferred_waiting: bool,
+	pub stamp_job_running: bool,
 }
 
 // Ratchet settings
@@ -677,6 +678,7 @@ impl Destination {
 			link_cost: None,
 			announce_timebase: 0,
 			timebase_deferred_waiting: false,
+			stamp_job_running: false,
 		}));
 
 		Ok(Destination {
@@ -777,32 +779,56 @@ impl Destination {
 		cost.clamp(0.0, crate::transport::STAMP_COST_CAP)
 	}
 
-	/// Ensure a valid destination stamp meeting `target_value()` exists, loading
-	/// from disk or generating and atomically persisting a new one if needed.
-	pub fn ensure_stamp(&mut self) -> Result<Vec<u8>, String> {
+	/// Returns true if a background destination stamp mining job is currently running.
+	pub fn is_stamp_job_running(&self) -> bool {
+		self.stamp_shared
+			.lock()
+			.unwrap_or_else(|e| e.into_inner())
+			.stamp_job_running
+	}
+
+	/// Non-blocking check for a valid destination stamp in memory or on disk (`.dstamp`).
+	pub fn cached_stamp(&mut self) -> Result<Option<Vec<u8>>, String> {
 		let target = self.target_value();
 		let min_val = crate::stamps::quantize_cost(target);
 		let material = self.stamp_material()?;
 
-		let mut shared = self.stamp_shared.lock().unwrap_or_else(|e| e.into_inner());
-		if let (Some(ref s), Some(v)) = (&shared.stamp, shared.stamp_value) {
-			if s.len() == crate::identity::STAMPLENGTH && v >= min_val {
-				self.stamp = Some(s.clone());
-				self.stamp_value = Some(v);
-				return Ok(s.clone());
+		{
+			let shared = self.stamp_shared.lock().unwrap_or_else(|e| e.into_inner());
+			if let (Some(ref s), Some(v)) = (&shared.stamp, shared.stamp_value) {
+				if s.len() == crate::identity::STAMPLENGTH && v >= min_val {
+					self.stamp = Some(s.clone());
+					self.stamp_value = Some(v);
+					return Ok(Some(s.clone()));
+				}
 			}
 		}
 
-		// Try persisted .dstamp file first
+		// Try persisted .dstamp file (outside stamp_shared lock)
 		if let Some((s, v)) = crate::stamps::load_destination_stamp(&self.hash, &material, target) {
+			let mut shared = self.stamp_shared.lock().unwrap_or_else(|e| e.into_inner());
 			shared.stamp = Some(s.clone());
 			shared.stamp_value = Some(v);
 			self.stamp = Some(s.clone());
 			self.stamp_value = Some(v);
-			return Ok(s);
+			return Ok(Some(s));
 		}
 
-		// Generate new universal destination stamp (expand_rounds=0, size=14)
+		Ok(None)
+	}
+
+	/// Ensure a valid destination stamp meeting `target_value()` exists, loading
+	/// from disk or generating and atomically persisting a new one if needed.
+	/// Drops `stamp_shared` before mining so concurrent readers never block.
+	pub fn ensure_stamp(&mut self) -> Result<Vec<u8>, String> {
+		if let Some(existing) = self.cached_stamp()? {
+			return Ok(existing);
+		}
+
+		let target = self.target_value();
+		let material = self.stamp_material()?;
+
+		// Generate new universal destination stamp (expand_rounds=0, size=14) with no lock held
 		let (stamp, value, _rounds) = crate::stamps::generate_stamp_with_options(
 			&material,
 			target,
@@ -810,7 +836,7 @@ impl Destination {
 			crate::identity::STAMPLENGTH,
 			None,
 			None,
-			None,
+			Some(&self.hash),
 		)
 		.ok_or_else(|| {
 			format!(
@@ -826,8 +852,11 @@ impl Destination {
 				false,
 			);
 		}
-		shared.stamp = Some(stamp.clone());
-		shared.stamp_value = Some(value);
+		{
+			let mut shared = self.stamp_shared.lock().unwrap_or_else(|e| e.into_inner());
+			shared.stamp = Some(stamp.clone());
+			shared.stamp_value = Some(value);
+		}
 		self.stamp = Some(stamp.clone());
 		self.stamp_value = Some(value);
 		crate::log(
@@ -1039,6 +1068,80 @@ impl Destination {
 		}
 
 		self.path_responses.retain(|_, (timestamp, _)| now.saturating_sub(*timestamp) < PR_TAG_WINDOW);
+
+		// RNS 1.6.2 Destination.announce / enqueue_stamped_announce:
+		// If no valid stamp is ready yet and mining meets the slow pooling threshold
+		// (>= 14.0, e.g. default 25.0), spawn a single deduplicated background mining
+		// thread so callers (UI / startup) return immediately without blocking.
+		// Cheap stamps (< 14.0), cached path responses, and `send = false` builds run inline.
+		let cached_response = path_response && tag.as_ref().is_some_and(|t| self.path_responses.contains_key(t));
+		if send
+			&& !cached_response
+			&& crate::transport::Transport::stamp_destinations()
+			&& self.target_value() >= crate::stamps::POOLING_THRESHOLD_COST
+			&& self.cached_stamp()?.is_none()
+		{
+			let claimed = {
+				let mut shared = self.stamp_shared.lock().unwrap_or_else(|e| e.into_inner());
+				if shared.stamp_job_running {
+					false
+				} else {
+					shared.stamp_job_running = true;
+					true
+				}
+			};
+			if claimed {
+				let mut dest_clone = self.clone();
+				let app_data_owned = app_data.map(|d| d.to_vec());
+				let attached_clone = attached_interface.clone();
+				let tag_clone = tag.clone();
+				thread::spawn(move || {
+					struct ResetStampJob(Arc<Mutex<SharedStampState>>);
+					impl Drop for ResetStampJob {
+						fn drop(&mut self) {
+							self.0.lock().unwrap_or_else(|e| e.into_inner()).stamp_job_running = false;
+						}
+					}
+					let _guard = ResetStampJob(Arc::clone(&dest_clone.stamp_shared));
+					if let Err(e) = dest_clone.ensure_stamp() {
+						crate::log(
+							format!(
+								"Could not generate destination stamp for {}, announce emission cancelled: {}",
+								dest_clone.hexhash, e
+							),
+							crate::LOG_WARNING,
+							false,
+							false,
+						);
+						return;
+					}
+					if let Err(e) = dest_clone.announce(
+						app_data_owned.as_deref(),
+						path_response,
+						attached_clone,
+						tag_clone,
+						true,
+					) {
+						crate::log(
+							format!("Error while emitting stamped announce for {}: {}", dest_clone.hexhash, e),
+							crate::LOG_ERROR,
+							false,
+							false,
+						);
+					} else if dest_clone.ratchets.as_ref().is_some_and(|r| !r.is_empty()) {
+						crate::transport::Transport::update_destination(dest_clone);
+					}
+				});
+			} else {
+				crate::log(
+					format!("Stamp generation for {} already running, dropping announce", self.hexhash),
+					crate::LOG_DEBUG,
+					false,
+					false,
+				);
+			}
+			return Ok(None);
+		}
 
 		// Check for cached announce data if this is a path response with a tag
 		let announce_data = if path_response && tag.is_some() {
