@@ -5619,12 +5619,16 @@ impl Transport {
         }
         ensure_paths();
         if let Some(hash) = packet.packet_hash.clone() {
+            if packet_type.as_deref() == Some("announce") {
+                crate::announce_cache::store_announce(
+                    hash,
+                    packet.raw.clone(),
+                    packet.receiving_interface.clone(),
+                );
+                return;
+            }
             let packet_hash = crate::hexrep(&hash, false);
-            let cachepath = if packet_type.as_deref() == Some("announce") {
-                crate::reticulum::cache_path().join("announces").join(packet_hash)
-            } else {
-                crate::reticulum::cache_path().join(packet_hash)
-            };
+            let cachepath = crate::reticulum::cache_path().join(packet_hash);
             let entry = CachedPacketEntry {
                 raw: packet.raw.clone(),
                 interface_name: packet.receiving_interface.clone(),
@@ -5639,6 +5643,16 @@ impl Transport {
 
     pub fn get_cached_packet(packet_hash: &[u8], packet_type: Option<String>) -> Option<Packet> {
         ensure_paths();
+        if packet_type.as_deref() == Some("announce") {
+            if let Some((raw, iface)) = crate::announce_cache::fetch_announce(packet_hash) {
+                let mut packet = Packet::new(None, Vec::new(), 0, 0, BROADCAST, crate::packet::HEADER_1, None, None, false, 0);
+                packet.raw = raw;
+                packet.receiving_interface = iface;
+                if packet.unpack() {
+                    return Some(packet);
+                }
+            }
+        }
         let packet_hash = crate::hexrep(packet_hash, false);
         let path = if packet_type.as_deref() == Some("announce") {
             crate::reticulum::cache_path().join("announces").join(packet_hash)
@@ -5724,6 +5738,8 @@ impl Transport {
             }
         }
 
+        drop(state);
+        crate::announce_cache::clean_announces(&active_paths);
         if let Ok(entries) = fs::read_dir(&target_path) {
             for entry in entries.flatten() {
                 let path = entry.path();
@@ -5867,6 +5883,7 @@ impl Transport {
     }
 
     pub fn persist_data() {
+        crate::announce_cache::flush_announces();
         Transport::save_packet_hashlist();
         Transport::save_path_table();
         Transport::save_tunnel_table();

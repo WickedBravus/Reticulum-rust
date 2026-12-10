@@ -785,6 +785,7 @@ impl Destination {
 			.lock()
 			.unwrap_or_else(|e| e.into_inner())
 			.stamp_job_running
+			|| crate::stamps::is_destination_stamp_job_running(&self.hash)
 	}
 
 	/// Non-blocking check for a valid destination stamp in memory or on disk (`.dstamp`).
@@ -804,8 +805,8 @@ impl Destination {
 			}
 		}
 
-		// Try persisted .dstamp file (outside stamp_shared lock)
-		if let Some((s, v)) = crate::stamps::load_destination_stamp(&self.hash, &material, target) {
+		// Try process-global stamp cache or persisted .dstamp file (outside stamp_shared lock)
+		if let Some((s, v)) = crate::stamps::cached_destination_stamp(&self.hash, &material, target) {
 			let mut shared = self.stamp_shared.lock().unwrap_or_else(|e| e.into_inner());
 			shared.stamp = Some(s.clone());
 			shared.stamp_value = Some(v);
@@ -852,6 +853,7 @@ impl Destination {
 				false,
 			);
 		}
+		crate::stamps::cache_destination_stamp(&self.hash, &stamp, value);
 		{
 			let mut shared = self.stamp_shared.lock().unwrap_or_else(|e| e.into_inner());
 			shared.stamp = Some(stamp.clone());
@@ -1081,14 +1083,17 @@ impl Destination {
 			&& self.target_value() >= crate::stamps::POOLING_THRESHOLD_COST
 			&& self.cached_stamp()?.is_none()
 		{
-			let claimed = {
+			let claimed = if crate::stamps::claim_destination_stamp_job(&self.hash) {
 				let mut shared = self.stamp_shared.lock().unwrap_or_else(|e| e.into_inner());
 				if shared.stamp_job_running {
+					crate::stamps::release_destination_stamp_job(&self.hash);
 					false
 				} else {
 					shared.stamp_job_running = true;
 					true
 				}
+			} else {
+				false
 			};
 			if claimed {
 				let mut dest_clone = self.clone();
@@ -1096,13 +1101,20 @@ impl Destination {
 				let attached_clone = attached_interface.clone();
 				let tag_clone = tag.clone();
 				thread::spawn(move || {
-					struct ResetStampJob(Arc<Mutex<SharedStampState>>);
+					struct ResetStampJob {
+						shared: Arc<Mutex<SharedStampState>>,
+						dest_hash: Vec<u8>,
+					}
 					impl Drop for ResetStampJob {
 						fn drop(&mut self) {
-							self.0.lock().unwrap_or_else(|e| e.into_inner()).stamp_job_running = false;
+							self.shared.lock().unwrap_or_else(|e| e.into_inner()).stamp_job_running = false;
+							crate::stamps::release_destination_stamp_job(&self.dest_hash);
 						}
 					}
-					let _guard = ResetStampJob(Arc::clone(&dest_clone.stamp_shared));
+					let _guard = ResetStampJob {
+						shared: Arc::clone(&dest_clone.stamp_shared),
+						dest_hash: dest_clone.hash.clone(),
+					};
 					if let Err(e) = dest_clone.ensure_stamp() {
 						crate::log(
 							format!(

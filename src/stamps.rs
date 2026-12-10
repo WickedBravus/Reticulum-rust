@@ -18,7 +18,8 @@ use rand::rngs::OsRng;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use once_cell::sync::Lazy;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Write;
 use std::path::PathBuf;
@@ -882,6 +883,61 @@ pub fn load_destination_stamp(
         return None;
     }
     Some((entry.stamp, val))
+}
+
+// Process-global destination stamp cache and background job deduplication table,
+// keyed by destination_hash (adapted from @redmanu/Reticulum-rust).
+static DESTINATION_STAMPS: Lazy<Mutex<HashMap<Vec<u8>, (Vec<u8>, f64)>>> =
+    Lazy::new(|| Mutex::new(HashMap::new()));
+static DESTINATION_STAMP_JOBS: Lazy<Mutex<HashSet<Vec<u8>>>> =
+    Lazy::new(|| Mutex::new(HashSet::new()));
+
+pub fn cache_destination_stamp(destination_hash: &[u8], stamp: &[u8], value: f64) {
+    let mut cache = DESTINATION_STAMPS.lock().unwrap_or_else(|e| e.into_inner());
+    cache.insert(destination_hash.to_vec(), (stamp.to_vec(), value));
+}
+
+pub fn cached_destination_stamp(
+    destination_hash: &[u8],
+    material: &[u8],
+    required_value: f64,
+) -> Option<(Vec<u8>, f64)> {
+    let min_val = quantize_cost(required_value);
+    {
+        let cache = DESTINATION_STAMPS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((stamp, value)) = cache.get(destination_hash) {
+            if stamp.len() == DESTINATION_STAMP_SIZE
+                && *value >= min_val
+                && stamp_valid(stamp, required_value, material)
+            {
+                return Some((stamp.clone(), *value));
+            }
+        }
+    }
+    let loaded = load_destination_stamp(destination_hash, material, required_value)?;
+    cache_destination_stamp(destination_hash, &loaded.0, loaded.1);
+    Some(loaded)
+}
+
+pub fn claim_destination_stamp_job(destination_hash: &[u8]) -> bool {
+    DESTINATION_STAMP_JOBS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(destination_hash.to_vec())
+}
+
+pub fn release_destination_stamp_job(destination_hash: &[u8]) {
+    DESTINATION_STAMP_JOBS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(destination_hash);
+}
+
+pub fn is_destination_stamp_job_running(destination_hash: &[u8]) -> bool {
+    DESTINATION_STAMP_JOBS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(destination_hash)
 }
 
 #[cfg(test)]

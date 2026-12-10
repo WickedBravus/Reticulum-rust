@@ -155,6 +155,7 @@ impl KnownDestinationStore {
             "PRAGMA synchronous=NORMAL;
              PRAGMA cache_size=-1024;
              PRAGMA wal_autocheckpoint=256;
+             PRAGMA journal_size_limit=8388608;
              CREATE TABLE IF NOT EXISTS known_destinations (
                  destination_hash BLOB PRIMARY KEY NOT NULL,
                  public_key       BLOB NOT NULL,
