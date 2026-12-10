@@ -27,6 +27,7 @@ pub mod packet;
 pub mod send_assertion;
 pub mod resolver;
 pub mod resource;
+pub mod py_rpc;
 pub mod reticulum;
 pub mod stamps;
 pub mod transport;
@@ -290,7 +291,7 @@ pub fn hexrep(data: &[u8], delimit: bool) -> String {
 /// Decode a hex string into bytes. Returns `None` if the string has odd length
 /// or contains non-hex characters.
 pub fn decode_hex(hex: &str) -> Option<Vec<u8>> {
-    if hex.len() % 2 != 0 {
+    if !hex.len().is_multiple_of(2) {
         return None;
     }
     let mut out = Vec::with_capacity(hex.len() / 2);
@@ -789,7 +790,7 @@ fn compute_stats(samples: &[f64]) -> Stats {
     sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
 
     let mean = sorted.iter().sum::<f64>() / count as f64;
-    let median = if count % 2 == 0 {
+    let median = if count.is_multiple_of(2) {
         (sorted[count / 2 - 1] + sorted[count / 2]) / 2.0
     } else {
         sorted[count / 2]

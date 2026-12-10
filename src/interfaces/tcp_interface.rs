@@ -333,18 +333,18 @@ impl TcpClientInterface {
 
     /// Initial connection attempt
     fn initial_connect(&mut self) -> Result<(), String> {
-        crate::log(&format!("TCP connecting to {}:{}...", self.target_ip, self.target_port), crate::LOG_NOTICE, false, false);
-        println!("Establishing TCP connection for {}...", self.to_string());
+        crate::log(format!("TCP connecting to {}:{}...", self.target_ip, self.target_port), crate::LOG_NOTICE, false, false);
+        println!("Establishing TCP connection for {}...", self);
         
         match self.connect(true) {
             Ok(_) => {
-                crate::log(&format!("TCP connection established to {}:{}", self.target_ip, self.target_port), crate::LOG_NOTICE, false, false);
-                println!("TCP connection for {} established", self.to_string());
+                crate::log(format!("TCP connection established to {}:{}", self.target_ip, self.target_port), crate::LOG_NOTICE, false, false);
+                println!("TCP connection for {} established", self);
                 // TODO: Start read_loop in thread
                 Ok(())
             }
             Err(e) => {
-                crate::log(&format!("TCP connection failed to {}:{}: {}", self.target_ip, self.target_port, e), crate::LOG_ERROR, false, false);
+                crate::log(format!("TCP connection failed to {}:{}: {}", self.target_ip, self.target_port, e), crate::LOG_ERROR, false, false);
                 // TODO: Start reconnect thread
                 Err(e)
             }
@@ -518,7 +518,7 @@ impl TcpClientInterface {
         if rc != 0 {
             let err = std::io::Error::last_os_error();
             crate::log(
-                &format!("TCP keepalive setsockopt({}, fd={}) FAILED: {} — peer drops may not be detected promptly", name, fd, err),
+                format!("TCP keepalive setsockopt({}, fd={}) FAILED: {} — peer drops may not be detected promptly", name, fd, err),
                 crate::LOG_ERROR, false, false,
             );
         }
@@ -552,7 +552,7 @@ impl TcpClientInterface {
             if rc != 0 {
                 let err = std::io::Error::last_os_error();
                 crate::log(
-                    &format!("TCP keepalive getsockopt({}, fd={}) FAILED: {}", name, fd, err),
+                    format!("TCP keepalive getsockopt({}, fd={}) FAILED: {}", name, fd, err),
                     crate::LOG_WARNING, false, false,
                 );
                 all_ok = false;
@@ -560,7 +560,7 @@ impl TcpClientInterface {
             }
             if !readback.honoured(*want, got) {
                 crate::log(
-                    &format!("TCP keepalive {} fd={} requested={} actual={} — kernel did not honor request", name, fd, want, got),
+                    format!("TCP keepalive {} fd={} requested={} actual={} — kernel did not honor request", name, fd, want, got),
                     crate::LOG_WARNING, false, false,
                 );
                 all_ok = false;
@@ -570,7 +570,7 @@ impl TcpClientInterface {
         }
         if all_ok {
             crate::log(
-                &format!("[KEEPALIVE] fd={} active — {}", fd, summary),
+                format!("[KEEPALIVE] fd={} active — {}", fd, summary),
                 crate::LOG_NOTICE, false, false,
             );
         }
@@ -622,7 +622,7 @@ impl TcpClientInterface {
             match self.connect(false) {
                 Ok(_) => {
                     if !self.never_connected {
-                        println!("Reconnected socket for {}", self.to_string());
+                        println!("Reconnected socket for {}", self);
                     }
                     break;
                 }
@@ -673,7 +673,7 @@ impl TcpClientInterface {
 
     /// Process outgoing data
     pub fn process_outgoing(&mut self, data: Vec<u8>) -> Result<(), String> {
-        crate::log(&format!("TCP outgoing {} bytes, online={}, detached={}", data.len(), self.base.online, self.detached), crate::LOG_VERBOSE, false, false);
+        crate::log(format!("TCP outgoing {} bytes, online={}, detached={}", data.len(), self.base.online, self.detached), crate::LOG_VERBOSE, false, false);
         if !self.base.online || self.detached {
             return Err("Interface offline or detached".to_string());
         }
@@ -701,14 +701,14 @@ impl TcpClientInterface {
                 use std::os::unix::io::AsRawFd;
                 socket.as_raw_fd()
             };
-            crate::log(&format!("TCP write fd={} framed_len={}", write_fd, framed.len()), crate::LOG_DEBUG, false, false);
+            crate::log(format!("TCP write fd={} framed_len={}", write_fd, framed.len()), crate::LOG_DEBUG, false, false);
             match socket.write_all(&framed) {
                 Ok(_) => {
                     self.base.txb += framed.len() as u64;
                 }
                 Err(e) => {
                     #[cfg(unix)]
-                    crate::log(&format!("TCP write failed on fd={}, marking offline: {}{}", write_fd, e, Self::defunct_note(write_fd)), crate::LOG_ERROR, false, false);
+                    crate::log(format!("TCP write failed on fd={}, marking offline: {}{}", write_fd, e, Self::defunct_note(write_fd)), crate::LOG_ERROR, false, false);
                     #[cfg(not(unix))]
                     crate::log(&format!("TCP write failed, marking offline: {}", e), crate::LOG_ERROR, false, false);
                     self.base.online = false;
@@ -769,10 +769,10 @@ impl TcpClientInterface {
                             Transport::set_interface_online(name, false);
                         }
                         if self.initiator && !self.detached {
-                            println!("Socket for {} was closed, attempting to reconnect...", self.to_string());
+                            println!("Socket for {} was closed, attempting to reconnect...", self);
                             self.reconnect();
                         } else {
-                            println!("Socket for remote client {} was closed", self.to_string());
+                            println!("Socket for remote client {} was closed", self);
                             // TODO: self.teardown()
                         }
                         break;
@@ -850,7 +850,7 @@ impl TcpClientInterface {
                                             self.process_incoming(unescaped);
                                         } else if !unescaped.is_empty() {
                                             crate::log(
-                                                &format!("Invalid HDLC frame of {} bytes received, dropping frame", unescaped.len()),
+                                                format!("Invalid HDLC frame of {} bytes received, dropping frame", unescaped.len()),
                                                 crate::LOG_DEBUG, false, false,
                                             );
                                         }
@@ -1062,7 +1062,7 @@ impl TcpClientInterface {
                         if let Ok(cloned_socket) = socket_ref.try_clone() {
                             #[cfg(unix)] {
                                 use std::os::unix::io::AsRawFd;
-                                crate::log(&format!("TCP socket clone: original_fd={} clone_fd={}", socket_ref.as_raw_fd(), cloned_socket.as_raw_fd()), crate::LOG_NOTICE, false, false);
+                                crate::log(format!("TCP socket clone: original_fd={} clone_fd={}", socket_ref.as_raw_fd(), cloned_socket.as_raw_fd()), crate::LOG_NOTICE, false, false);
                             }
                             // Clear any stale kill-switch from a previous
                             // wedged connection — the new socket is healthy
@@ -1106,18 +1106,16 @@ impl TcpClientInterface {
                             Transport::unregister_outbound_handler(name);
                         }
                         crate::log(
-                            &format!("TCP server client {:?} has no usable socket, deregistered", iface_name),
+                            format!("TCP server client {:?} has no usable socket, deregistered", iface_name),
                             crate::LOG_WARNING, false, false,
                         );
                         break 'running;
                     }
                     crate::log(
-                        &format!("TCP read loop: no socket for {:?}, entering reconnect", iface_name),
+                        format!("TCP read loop: no socket for {:?}, entering reconnect", iface_name),
                         crate::LOG_NOTICE, false, false,
                     );
-                } else {
-
-                let (raw_socket, interface_name, kiss_framing, hw_mtu, ifac_size, is_initiator, force_read_exit) = socket_result.unwrap();
+                } else if let Some((raw_socket, interface_name, kiss_framing, hw_mtu, ifac_size, is_initiator, force_read_exit)) = socket_result {
                 // What identifies the clone as this connection's if a read
                 // fails EBADF.
                 let clone_local = raw_socket.local_addr().ok();
@@ -1127,7 +1125,7 @@ impl TcpClientInterface {
                 let mut socket = std::mem::ManuallyDrop::new(raw_socket);
                 let mut ebadf = false;
 
-                crate::log(&format!("TCP read loop started for {:?}", interface_name), crate::LOG_NOTICE, false, false);
+                crate::log(format!("TCP read loop started for {:?}", interface_name), crate::LOG_NOTICE, false, false);
                 let connected_at = Instant::now();
 
                 // NEVER REMOVE EVER — see DESIGN_PRINCIPLES.md §2
@@ -1162,7 +1160,7 @@ impl TcpClientInterface {
                 // interval is a belt-and-braces backstop.
                 // NEVER REMOVE EVER — see DESIGN_PRINCIPLES.md §1
                 if let Err(e) = socket.set_read_timeout(Some(Duration::from_secs(Self::READ_WAKE_INTERVAL))) {
-                    crate::log(&format!("TCP read loop: set_read_timeout failed: {}", e), crate::LOG_WARNING, false, false);
+                    crate::log(format!("TCP read loop: set_read_timeout failed: {}", e), crate::LOG_WARNING, false, false);
                 }
 
                 // Framing state resets on each new connection.
@@ -1187,7 +1185,7 @@ impl TcpClientInterface {
                         Ok(n) => {
                             read_count += 1;
                             last_data_time = std::time::Instant::now();
-                            crate::log(&format!("TCP inbound: {} bytes (read #{})", n, read_count), crate::LOG_VERBOSE, false, false);
+                            crate::log(format!("TCP inbound: {} bytes (read #{})", n, read_count), crate::LOG_VERBOSE, false, false);
                             let data_in = &buf[..n];
 
                             if kiss_framing {
@@ -1224,7 +1222,7 @@ impl TcpClientInterface {
                                 }
                             } else {
                                 frame_buffer.extend_from_slice(data_in);
-                                crate::log(&format!("TCP HDLC: frame_buffer len={} after extend", frame_buffer.len()), crate::LOG_DEBUG, false, false);
+                                crate::log(format!("TCP HDLC: frame_buffer len={} after extend", frame_buffer.len()), crate::LOG_DEBUG, false, false);
 
                                 loop {
                                     if let Some(frame_start) = frame_buffer.iter().position(|&b| b == Hdlc::FLAG) {
@@ -1251,7 +1249,7 @@ impl TcpClientInterface {
 
                                             // RNS/Interfaces/TCPInterface.py:401-403
                                             if Self::check_frame_len(unescaped.len(), hw_mtu, ifac_size) {
-                                                crate::log(&format!("TCP frame: {} bytes, passing to Transport::inbound", unescaped.len()), crate::LOG_DEBUG, false, false);
+                                                crate::log(format!("TCP frame: {} bytes, passing to Transport::inbound", unescaped.len()), crate::LOG_DEBUG, false, false);
                                                 let _ = std::io::Write::flush(&mut std::io::stderr());
                                                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                                                     Transport::inbound(unescaped.clone(), interface_name.clone())
@@ -1269,17 +1267,17 @@ impl TcpClientInterface {
                                                         } else {
                                                             "unknown panic".to_string()
                                                         };
-                                                        crate::log(&format!("TCP frame: Transport::inbound PANICKED: {}", detail), crate::LOG_ERROR, false, false);
+                                                        crate::log(format!("TCP frame: Transport::inbound PANICKED: {}", detail), crate::LOG_ERROR, false, false);
                                                     }
                                                 }
                                             } else if !unescaped.is_empty() {
-                                                crate::log(&format!("Invalid HDLC frame of {} bytes received, dropping frame", unescaped.len()), crate::LOG_DEBUG, false, false);
+                                                crate::log(format!("Invalid HDLC frame of {} bytes received, dropping frame", unescaped.len()), crate::LOG_DEBUG, false, false);
                                             }
 
                                             frame_buffer.drain(..frame_end);
-                                            crate::log(&format!("TCP HDLC: drained to frame_end={} (FLAG retained as next frame start), remaining={}", frame_end, frame_buffer.len()), crate::LOG_DEBUG, false, false);
+                                            crate::log(format!("TCP HDLC: drained to frame_end={} (FLAG retained as next frame start), remaining={}", frame_end, frame_buffer.len()), crate::LOG_DEBUG, false, false);
                                         } else {
-                                            crate::log(&format!("TCP HDLC: partial frame, waiting (buf={})", frame_buffer.len()), crate::LOG_DEBUG, false, false);
+                                            crate::log(format!("TCP HDLC: partial frame, waiting (buf={})", frame_buffer.len()), crate::LOG_DEBUG, false, false);
                                             // RNS/Interfaces/TCPInterface.py:408
                                             if Self::frame_buffer_exceeded(frame_buffer.len(), hw_mtu) {
                                                 frame_buffer.clear();
@@ -1287,7 +1285,7 @@ impl TcpClientInterface {
                                             break;
                                         }
                                     } else {
-                                        crate::log(&format!("TCP HDLC: no flag byte in buffer (buf={})", frame_buffer.len()), crate::LOG_DEBUG, false, false);
+                                        crate::log(format!("TCP HDLC: no flag byte in buffer (buf={})", frame_buffer.len()), crate::LOG_DEBUG, false, false);
                                         frame_buffer.clear();
                                         break;
                                     }
@@ -1333,7 +1331,7 @@ impl TcpClientInterface {
                             let idle_secs = last_data_time.elapsed().as_secs();
                             if Self::read_watchdog_enforced() && idle_secs >= Self::READ_WATCHDOG_TIMEOUT {
                                 crate::log(
-                                    &format!(
+                                    format!(
                                         "TCP watchdog: no data received for {}s (threshold {}s), connection appears dead — triggering reconnect",
                                         idle_secs, Self::READ_WATCHDOG_TIMEOUT
                                     ),
@@ -1352,9 +1350,9 @@ impl TcpClientInterface {
                                 let fd = socket.as_raw_fd();
                                 if e.raw_os_error() == Some(9) { // EBADF
                                     ebadf = true;
-                                    crate::log(&format!("TCP read loop: EBADF on fd={}{}", fd, Self::defunct_note(fd)), crate::LOG_ERROR, false, false);
+                                    crate::log(format!("TCP read loop: EBADF on fd={}{}", fd, Self::defunct_note(fd)), crate::LOG_ERROR, false, false);
                                 } else {
-                                    crate::log(&format!("TCP read loop: socket error on fd={}: {}", fd, e), crate::LOG_ERROR, false, false);
+                                    crate::log(format!("TCP read loop: socket error on fd={}: {}", fd, e), crate::LOG_ERROR, false, false);
                                 }
                             }
                             #[cfg(not(unix))]
@@ -1376,7 +1374,7 @@ impl TcpClientInterface {
                 // does that, and then its number may belong to someone else.
                 if ebadf && !Self::clone_still_ours(&socket, clone_local) {
                     crate::log(
-                        &format!(
+                        format!(
                             "TCP read loop: after EBADF the clone's descriptor is not this connection's (local address {:?}, was {:?}) — leaving it open rather than close a number that may belong to someone else",
                             socket.local_addr().ok(), clone_local,
                         ),
@@ -1392,7 +1390,7 @@ impl TcpClientInterface {
                     short_lived_streak = Self::next_short_lived_streak(short_lived_streak, lifetime);
                     if short_lived_streak > 0 {
                         crate::log(
-                            &format!(
+                            format!(
                                 "TCP: connection lived only {:.1}s before the peer closed it ({} in a row) — treating it as a reject, next wait {}s",
                                 lifetime, short_lived_streak, Self::reconnect_wait_secs(short_lived_streak)
                             ),
@@ -1417,7 +1415,7 @@ impl TcpClientInterface {
                         crate::transport::Transport::deregister_interface_stub(name);
                         crate::transport::Transport::unregister_outbound_handler(name);
                         crate::log(
-                            &format!("TCP server client disconnected, deregistered interface {}", name),
+                            format!("TCP server client disconnected, deregistered interface {}", name),
                             crate::LOG_NOTICE, false, false,
                         );
                     }
@@ -1455,12 +1453,12 @@ impl TcpClientInterface {
 
                     if let Some(max) = max_tries {
                         if attempts as usize > max {
-                            crate::log(&format!("TCP reconnect: max attempts ({}) reached, giving up", max), crate::LOG_ERROR, false, false);
+                            crate::log(format!("TCP reconnect: max attempts ({}) reached, giving up", max), crate::LOG_ERROR, false, false);
                             break 'reconnect false;
                         }
                     }
 
-                    crate::log(&format!("TCP reconnect attempt {}...", attempts), crate::LOG_NOTICE, false, false);
+                    crate::log(format!("TCP reconnect attempt {}...", attempts), crate::LOG_NOTICE, false, false);
                     let result = {
                         let mut iface = interface.lock().unwrap();
                         iface.connect(false)
@@ -1476,7 +1474,7 @@ impl TcpClientInterface {
                             // reachable from a shell while this process is
                             // background-restricted, and "failed" alone
                             // cannot tell that apart from a dead peer.
-                            crate::log(&format!("TCP reconnect attempt {} failed: {}", attempts, e), crate::LOG_WARNING, false, false);
+                            crate::log(format!("TCP reconnect attempt {} failed: {}", attempts, e), crate::LOG_WARNING, false, false);
                         }
                     }
                 }; // 'reconnect
@@ -1574,7 +1572,7 @@ impl TcpClientInterface {
                 }
 
                 crate::log(
-                    &format!("[HEARTBEAT] iface={} synthesize_tunnel", iname),
+                    format!("[HEARTBEAT] iface={} synthesize_tunnel", iname),
                     crate::LOG_DEBUG, false, false,
                 );
                 Transport::synthesize_tunnel(&iname, &irepr);
@@ -1617,21 +1615,6 @@ impl TcpClientInterface {
         self.socket = None;
     }
 
-    /// Get string representation
-    pub fn to_string(&self) -> String {
-        let ip_str = if self.target_ip.contains(':') {
-            format!("[{}]", self.target_ip)
-        } else {
-            self.target_ip.clone()
-        };
-        
-        format!(
-            "TCPInterface[{}/{}:{}]",
-            self.base.name.as_ref().unwrap_or(&"unnamed".to_string()),
-            ip_str,
-            self.target_port
-        )
-    }
 }
 
 /// TCP Server Interface
@@ -1884,7 +1867,7 @@ impl TcpServerInterface {
                         iface.parent_spawned = Some(Arc::downgrade(&spawned));
 
                         iface_name = iface.base.name.clone().unwrap_or_default();
-                        println!("Spawned new TCPClient Interface: {}", iface.to_string());
+                        println!("Spawned new TCPClient Interface: {}", iface);
                     }
 
                     // Register the spawned interface with Transport so it can send outbound data
@@ -1964,32 +1947,39 @@ impl TcpServerInterface {
         // Listener will be dropped when Arc count reaches 0
     }
 
-    /// Get string representation
-    pub fn to_string(&self) -> String {
-        let ip_str = if self.bind_ip.contains(':') {
-            format!("[{}]", self.bind_ip)
-        } else {
-            self.bind_ip.clone()
-        };
-        
-        format!(
-            "TCPServerInterface[{}/{}:{}]",
-            self.base.name.as_ref().unwrap_or(&"unnamed".to_string()),
-            ip_str,
-            self.bind_port
-        )
-    }
 }
 
 impl std::fmt::Display for TcpClientInterface {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.to_string())
+        let ip_str = if self.target_ip.contains(':') {
+            format!("[{}]", self.target_ip)
+        } else {
+            self.target_ip.clone()
+        };
+        write!(
+            f,
+            "TCPInterface[{}/{}:{}]",
+            self.base.name.as_deref().unwrap_or("unnamed"),
+            ip_str,
+            self.target_port
+        )
     }
 }
 
 impl std::fmt::Display for TcpServerInterface {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.to_string())
+        let ip_str = if self.bind_ip.contains(':') {
+            format!("[{}]", self.bind_ip)
+        } else {
+            self.bind_ip.clone()
+        };
+        write!(
+            f,
+            "TCPServerInterface[{}/{}:{}]",
+            self.base.name.as_deref().unwrap_or("unnamed"),
+            ip_str,
+            self.bind_port
+        )
     }
 }
 
@@ -2501,7 +2491,7 @@ mod tests {
         //
         // ManuallyDrop goes out of scope here without calling close().
         // (std::mem::drop on a ManuallyDrop is intentionally a no-op)
-        std::mem::forget(manual);
+        let _ = manual;
 
         // The innocent socket must still be alive
         innocent.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
@@ -2589,7 +2579,7 @@ mod tests {
         // Verify clone is now EBADF
         let buf = [0u8; 16];
         // Deref through ManuallyDrop to get &TcpStream
-        let read_result = (&*clone).set_read_timeout(Some(Duration::from_millis(100)));
+        let read_result = &clone.set_read_timeout(Some(Duration::from_millis(100)));
         eprintln!("phase4: set_read_timeout after close: {:?}", read_result);
 
         // The read loop would detect EBADF here and set ebadf=true
@@ -2606,7 +2596,7 @@ mod tests {
         // Drop the ManuallyDrop — this MUST NOT call close()
         // (if it did, it would close the decoy file)
         // ManuallyDrop prevents the inner TcpStream's Drop from running.
-        std::mem::forget(clone);
+        let _ = clone;
 
         // Verify decoy is still alive (ManuallyDrop protected it)
         if let Some(ref f) = decoy {
@@ -2692,8 +2682,7 @@ mod tests {
 
         frame_buffer.extend_from_slice(&stream);
 
-        loop {
-            if let Some(frame_start) = frame_buffer.iter().position(|&b| b == Hdlc::FLAG) {
+        while let Some(frame_start) = frame_buffer.iter().position(|&b| b == Hdlc::FLAG) {
                 if let Some(frame_end_offset) = frame_buffer[frame_start + 1..].iter().position(|&b| b == Hdlc::FLAG) {
                     let frame_end = frame_start + 1 + frame_end_offset;
                     let frame = &frame_buffer[frame_start + 1..frame_end];
@@ -2726,9 +2715,6 @@ mod tests {
                 } else {
                     break;
                 }
-            } else {
-                break;
-            }
         }
 
         assert_eq!(
@@ -2951,7 +2937,7 @@ impl TcpServerInterface {
                 Err(e) if e.kind() == std::io::ErrorKind::AddrInUse && started.elapsed() < budget => {
                     if !warned {
                         crate::log(
-                            &format!("TCP server: {} is still in use (previous instance shutting down?) — retrying for up to {}s", addr, budget.as_secs()),
+                            format!("TCP server: {} is still in use (previous instance shutting down?) — retrying for up to {}s", addr, budget.as_secs()),
                             crate::LOG_WARNING, false, false,
                         );
                         warned = true;

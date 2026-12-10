@@ -8,6 +8,7 @@ use std::io::{Read, Result as IoResult, Write};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
+#[derive(Default)]
 pub struct StreamDataMessage {
 	pub stream_id: u16,
 	pub data: Vec<u8>,
@@ -15,16 +16,6 @@ pub struct StreamDataMessage {
 	pub compressed: bool,
 }
 
-impl Default for StreamDataMessage {
-	fn default() -> Self {
-		StreamDataMessage {
-			stream_id: 0,
-			data: Vec::new(),
-			eof: false,
-			compressed: false,
-		}
-	}
-}
 
 impl StreamDataMessage {
 	pub const STREAM_ID_MAX: u16 = 0x3fff;

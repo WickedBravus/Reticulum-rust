@@ -204,7 +204,7 @@ fn job_simple(stamp_cost: u32, workblock: &[u8], material: &[u8]) -> (Option<Vec
             return (None, rounds);
         }
 
-        if rounds % 2500 == 0 {
+        if rounds.is_multiple_of(2500) {
             let elapsed = rounds_start.elapsed().as_secs_f64();
             let speed = if elapsed > 0.0 { rounds as f64 / elapsed } else { 0.0 };
             log(format!("Stamp generation running. {rounds} rounds completed so far, {} rounds per second",
@@ -414,8 +414,8 @@ mod tests {
     #[test]
     fn wrong_length_stamps_are_rejected() {
         let workblock = LXStamper::stamp_workblock(FIXTURE, 16);
-        assert!(!LXStamper::stamp_valid(&vec![0u8; LXStamper::STAMP_SIZE - 1], 1, &workblock));
-        assert!(!LXStamper::stamp_valid(&vec![0u8; LXStamper::STAMP_SIZE + 1], 1, &workblock));
+        assert!(!LXStamper::stamp_valid(&[0u8; LXStamper::STAMP_SIZE - 1], 1, &workblock));
+        assert!(!LXStamper::stamp_valid(&[0u8; LXStamper::STAMP_SIZE + 1], 1, &workblock));
     }
 
     #[test]

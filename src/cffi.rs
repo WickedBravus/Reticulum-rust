@@ -1,3 +1,12 @@
+//! C FFI bindings for Reticulum-rust.
+//!
+//! # Safety
+//! All `extern "C"` entry points accepting raw pointers require the caller to
+//! pass valid, non-aliasing pointers for the specified lengths (or NULL where
+//! explicitly permitted) and to free returned buffers with the matching free
+//! routine.
+#![allow(clippy::missing_safety_doc)]
+
 //! Universal C FFI for the Reticulum transport client.
 //!
 //! This is the **single, authoritative** C interface for any language bridge
@@ -70,7 +79,7 @@ macro_rules! with_client {
 /// Get the last error message.  Caller must free with [`rns_free_string`].
 /// Returns NULL if no error is set.
 #[no_mangle]
-pub extern "C" fn rns_last_error() -> *mut c_char {
+pub unsafe extern "C" fn rns_last_error() -> *mut c_char {
     match take_error() {
         Some(msg) => string_to_cstr(&msg),
         None => std::ptr::null_mut(),
@@ -79,7 +88,7 @@ pub extern "C" fn rns_last_error() -> *mut c_char {
 
 /// Free a string returned by this library.
 #[no_mangle]
-pub extern "C" fn rns_free_string(ptr: *mut c_char) {
+pub unsafe extern "C" fn rns_free_string(ptr: *mut c_char) {
     if !ptr.is_null() {
         unsafe { let _ = CString::from_raw(ptr); }
     }
@@ -87,7 +96,7 @@ pub extern "C" fn rns_free_string(ptr: *mut c_char) {
 
 /// Free bytes returned by this library.
 #[no_mangle]
-pub extern "C" fn rns_free_bytes(ptr: *mut u8, len: u32) {
+pub unsafe extern "C" fn rns_free_bytes(ptr: *mut u8, len: u32) {
     if !ptr.is_null() && len > 0 {
         unsafe { let _ = Vec::from_raw_parts(ptr, len as usize, len as usize); }
     }
@@ -101,7 +110,7 @@ pub extern "C" fn rns_free_bytes(ptr: *mut u8, len: u32) {
 ///
 /// Returns a client handle (>0) or 0 on error.
 #[no_mangle]
-pub extern "C" fn rns_client_start(
+pub unsafe extern "C" fn rns_client_start(
     config_dir: *const c_char,
     identity_path: *const c_char,
     create_identity: i32,
@@ -126,7 +135,7 @@ pub extern "C" fn rns_client_start(
 /// Shut down a client: destroy identity + tear down transport.
 /// Handle is invalidated.  Returns 0 on success, -1 on error.
 #[no_mangle]
-pub extern "C" fn rns_client_shutdown(client: u64) -> i32 {
+pub unsafe extern "C" fn rns_client_shutdown(client: u64) -> i32 {
     let arc: Arc<Mutex<ReticulumClient>> = match get_handle(client) {
         Some(h) => h,
         None => {
@@ -155,7 +164,7 @@ pub extern "C" fn rns_client_shutdown(client: u64) -> i32 {
 /// functions like `rns_link_request`).
 /// Returns 0 on error.
 #[no_mangle]
-pub extern "C" fn rns_client_identity_handle(client: u64) -> u64 {
+pub unsafe extern "C" fn rns_client_identity_handle(client: u64) -> u64 {
     let arc: Arc<Mutex<ReticulumClient>> = match get_handle(client) {
         Some(h) => h,
         None => {
@@ -170,7 +179,7 @@ pub extern "C" fn rns_client_identity_handle(client: u64) -> u64 {
 /// Get the client's 16-byte identity hash.
 /// Writes to `out_buf`.  Returns bytes written, or -1 on error.
 #[no_mangle]
-pub extern "C" fn rns_client_identity_hash(
+pub unsafe extern "C" fn rns_client_identity_hash(
     client: u64,
     out_buf: *mut u8,
     buf_len: u32,
@@ -192,7 +201,7 @@ pub extern "C" fn rns_client_identity_hash(
 /// `aspects` is comma-separated (e.g. "delivery" or "apns,notify").
 /// Writes to `out_buf`.  Returns bytes written, or -1 on error.
 #[no_mangle]
-pub extern "C" fn rns_client_dest_hash(
+pub unsafe extern "C" fn rns_client_dest_hash(
     client: u64,
     app_name: *const c_char,
     aspects: *const c_char,
@@ -225,7 +234,7 @@ pub extern "C" fn rns_client_dest_hash(
 
 /// Persist path table and cached data to disk.
 #[no_mangle]
-pub extern "C" fn rns_client_persist(client: u64) {
+pub unsafe extern "C" fn rns_client_persist(client: u64) {
     if let Some(arc) = get_handle::<Arc<Mutex<ReticulumClient>>>(client) {
         if let Ok(c) = arc.lock() {
             c.persist();
@@ -239,7 +248,7 @@ pub extern "C" fn rns_client_persist(client: u64) {
 
 /// Check whether transport has a path to the destination.  Returns 1/0.
 #[no_mangle]
-pub extern "C" fn rns_transport_has_path(dest_hash: *const u8, len: u32) -> i32 {
+pub unsafe extern "C" fn rns_transport_has_path(dest_hash: *const u8, len: u32) -> i32 {
     let h = slice_from_raw(dest_hash, len);
     if ffi::transport_has_path(&h) { 1 } else { 0 }
 }
@@ -248,14 +257,14 @@ pub extern "C" fn rns_transport_has_path(dest_hash: *const u8, len: u32) -> i32 
 /// known-destinations table. Outbound encrypted send needs identity,
 /// not just a path.  Returns 1/0.
 #[no_mangle]
-pub extern "C" fn rns_identity_known(dest_hash: *const u8, len: u32) -> i32 {
+pub unsafe extern "C" fn rns_identity_known(dest_hash: *const u8, len: u32) -> i32 {
     let h = slice_from_raw(dest_hash, len);
     if ffi::identity_known(&h) { 1 } else { 0 }
 }
 
 /// Request a path to a destination.  Returns 0 on success, -1 on error.
 #[no_mangle]
-pub extern "C" fn rns_transport_request_path(dest_hash: *const u8, len: u32) -> i32 {
+pub unsafe extern "C" fn rns_transport_request_path(dest_hash: *const u8, len: u32) -> i32 {
     let h = slice_from_raw(dest_hash, len);
     match ffi::transport_request_path(&h) {
         Ok(()) => 0,
@@ -265,7 +274,7 @@ pub extern "C" fn rns_transport_request_path(dest_hash: *const u8, len: u32) -> 
 
 /// Get hop count to a destination.  Returns hops or -1 if unknown.
 #[no_mangle]
-pub extern "C" fn rns_transport_hops_to(dest_hash: *const u8, len: u32) -> i32 {
+pub unsafe extern "C" fn rns_transport_hops_to(dest_hash: *const u8, len: u32) -> i32 {
     let h = slice_from_raw(dest_hash, len);
     ffi::transport_hops_to(&h)
 }
@@ -273,7 +282,7 @@ pub extern "C" fn rns_transport_hops_to(dest_hash: *const u8, len: u32) -> i32 {
 /// Query whether a configured interface (by name) is currently online.
 /// Returns: 1 = online, 0 = offline, -1 = unknown / no such interface.
 #[no_mangle]
-pub extern "C" fn rns_interface_online(name: *const c_char) -> i32 {
+pub unsafe extern "C" fn rns_interface_online(name: *const c_char) -> i32 {
     let n = unsafe { cstr_to_string(name) };
     if n.is_empty() {
         set_error("interface name is empty".into());
@@ -301,7 +310,7 @@ pub extern "C" fn rns_interface_online(name: *const c_char) -> i32 {
 ///
 /// Returns 0 on success.
 #[no_mangle]
-pub extern "C" fn rns_transport_publish_destination(
+pub unsafe extern "C" fn rns_transport_publish_destination(
     dest_hash: *const u8,
     hash_len: u32,
     refresh_secs: f64,
@@ -325,7 +334,7 @@ pub extern "C" fn rns_transport_publish_destination(
 /// Remove a destination from the announce daemon's published set.
 /// Returns 0 on success.
 #[no_mangle]
-pub extern "C" fn rns_transport_unpublish_destination(
+pub unsafe extern "C" fn rns_transport_unpublish_destination(
     dest_hash: *const u8,
     hash_len: u32,
 ) -> i32 {
@@ -341,7 +350,7 @@ pub extern "C" fn rns_transport_unpublish_destination(
 /// Query whether a destination is currently published.
 /// Returns 1 = published, 0 = not published, -1 = invalid input.
 #[no_mangle]
-pub extern "C" fn rns_transport_is_published(
+pub unsafe extern "C" fn rns_transport_is_published(
     dest_hash: *const u8,
     hash_len: u32,
 ) -> i32 {
@@ -359,13 +368,13 @@ pub extern "C" fn rns_transport_is_published(
 
 /// Enable/disable announce filtering.  1 = drop, 0 = accept.
 #[no_mangle]
-pub extern "C" fn rns_set_drop_announces(enabled: i32) {
+pub unsafe extern "C" fn rns_set_drop_announces(enabled: i32) {
     ffi::set_drop_announces(enabled != 0);
 }
 
 /// Set keepalive interval in seconds.  Returns 0 on success.
 #[no_mangle]
-pub extern "C" fn rns_set_keepalive_interval(secs: f64) -> i32 {
+pub unsafe extern "C" fn rns_set_keepalive_interval(secs: f64) -> i32 {
     match ffi::set_keepalive_interval(secs) {
         Ok(()) => 0,
         Err(e) => { set_error(e); -1 }
@@ -378,7 +387,7 @@ pub extern "C" fn rns_set_keepalive_interval(secs: f64) -> i32 {
 
 /// Load identity from raw bytes.  Returns handle or 0 on error.
 #[no_mangle]
-pub extern "C" fn rns_identity_from_bytes(bytes: *const u8, len: u32) -> u64 {
+pub unsafe extern "C" fn rns_identity_from_bytes(bytes: *const u8, len: u32) -> u64 {
     let b = slice_from_raw(bytes, len);
     match ffi::identity_from_bytes(&b) {
         Ok(h) => h,
@@ -389,7 +398,7 @@ pub extern "C" fn rns_identity_from_bytes(bytes: *const u8, len: u32) -> u64 {
 /// Get identity public key.  Writes to `out_buf` (>= 64 bytes).
 /// Returns byte count written, or -1 on error.
 #[no_mangle]
-pub extern "C" fn rns_identity_public_key(
+pub unsafe extern "C" fn rns_identity_public_key(
     handle: u64,
     out_buf: *mut u8,
     buf_len: u32,
@@ -411,7 +420,7 @@ pub extern "C" fn rns_identity_public_key(
 
 /// Destroy a standalone identity handle.  Returns 0 on success, -1 on error.
 #[no_mangle]
-pub extern "C" fn rns_identity_destroy(handle: u64) -> i32 {
+pub unsafe extern "C" fn rns_identity_destroy(handle: u64) -> i32 {
     match ffi::identity_destroy(handle) {
         Ok(()) => 0,
         Err(e) => { set_error(e); -1 }
@@ -427,7 +436,7 @@ pub extern "C" fn rns_identity_destroy(handle: u64) -> i32 {
 /// The remote identity must be in the known-destinations table (announce heard).
 /// Returns 0 on success, -1 on error.
 #[no_mangle]
-pub extern "C" fn rns_packet_send_to_hash(
+pub unsafe extern "C" fn rns_packet_send_to_hash(
     dest_hash: *const u8,
     dest_hash_len: u32,
     app_name: *const c_char,
@@ -473,7 +482,7 @@ pub extern "C" fn rns_packet_send_to_hash(
 /// Returns response bytes (free with `rns_free_bytes`), or NULL on error
 /// (check `rns_last_error`).
 #[no_mangle]
-pub extern "C" fn rns_link_request(
+pub unsafe extern "C" fn rns_link_request(
     dest_hash: *const u8,
     dest_hash_len: u32,
     app_name: *const c_char,
@@ -521,7 +530,7 @@ pub extern "C" fn rns_link_request(
 /// immediate connect instead of waiting out the full polling interval.
 /// Safe to call at any time; no-op if all interfaces are already online.
 #[no_mangle]
-pub extern "C" fn rns_nudge_reconnect() {
+pub unsafe extern "C" fn rns_nudge_reconnect() {
     crate::interfaces::tcp_interface::nudge_reconnect();
 }
 
@@ -851,7 +860,7 @@ pub unsafe extern "C" fn rns_rnode_iface_get_stats(
 /// Returns 0 on success, -1 on error.
 #[cfg(feature = "serial")]
 #[no_mangle]
-pub extern "C" fn rns_rnode_iface_id_beacon_now(handle: u64) -> i32 {
+pub unsafe extern "C" fn rns_rnode_iface_id_beacon_now(handle: u64) -> i32 {
     match crate::ffi::rnode_iface_id_beacon_now(handle) {
         Ok(()) => 0,
         Err(e) => {
@@ -867,7 +876,7 @@ pub extern "C" fn rns_rnode_iface_id_beacon_now(handle: u64) -> i32 {
 /// Returns 0 on success, -1 on error.
 #[cfg(feature = "serial")]
 #[no_mangle]
-pub extern "C" fn rns_rnode_iface_deregister(handle: u64) -> i32 {
+pub unsafe extern "C" fn rns_rnode_iface_deregister(handle: u64) -> i32 {
     match crate::ffi::rnode_iface_deregister(handle) {
         Ok(()) => 0,
         Err(e) => {
@@ -884,13 +893,13 @@ pub extern "C" fn rns_rnode_iface_deregister(handle: u64) -> i32 {
 /// Return the RNS protocol version string (e.g. "1.6.2").
 /// Caller must free with [`rns_free_string`].
 #[no_mangle]
-pub extern "C" fn rns_version() -> *mut c_char {
+pub unsafe extern "C" fn rns_version() -> *mut c_char {
     string_to_cstr(crate::version::VERSION)
 }
 
 /// Enable or disable network stamp enforcement (announces, PRs, LRs).
 #[no_mangle]
-pub extern "C" fn rns_stamps_set_enforced(enforced: i32) {
+pub unsafe extern "C" fn rns_stamps_set_enforced(enforced: i32) {
     let flag = enforced != 0;
     crate::transport::Transport::set_stamps_enforced(flag);
     crate::transport::Transport::set_lr_stamps_enforced(flag);
@@ -898,13 +907,13 @@ pub extern "C" fn rns_stamps_set_enforced(enforced: i32) {
 
 /// Query whether network stamp enforcement is currently enabled (1 = yes, 0 = no).
 #[no_mangle]
-pub extern "C" fn rns_stamps_get_enforced() -> i32 {
+pub unsafe extern "C" fn rns_stamps_get_enforced() -> i32 {
     if crate::transport::Transport::stamps_enforced() { 1 } else { 0 }
 }
 
 /// Configure global stamp cost/value parameters (negative values keep existing setting).
 #[no_mangle]
-pub extern "C" fn rns_stamps_set_costs(
+pub unsafe extern "C" fn rns_stamps_set_costs(
     destination_cost: f64,
     destination_value: f64,
     pr_cost: f64,
@@ -931,7 +940,7 @@ pub extern "C" fn rns_stamps_set_costs(
 /// Recall the verified destination stamp value for a destination hash.
 /// Returns a negative value (-1.0) if unknown.
 #[no_mangle]
-pub extern "C" fn rns_identity_recall_stamp_value(dest_hash: *const u8, len: u32) -> f64 {
+pub unsafe extern "C" fn rns_identity_recall_stamp_value(dest_hash: *const u8, len: u32) -> f64 {
     let h = slice_from_raw(dest_hash, len);
     crate::identity::Identity::recall_stamp_value(&h).unwrap_or(-1.0)
 }
@@ -939,21 +948,21 @@ pub extern "C" fn rns_identity_recall_stamp_value(dest_hash: *const u8, len: u32
 /// Recall the announced link request stamp cost for a destination hash.
 /// Returns a negative value (-1.0) if none was announced or destination is unknown.
 #[no_mangle]
-pub extern "C" fn rns_identity_recall_link_cost(dest_hash: *const u8, len: u32) -> f64 {
+pub unsafe extern "C" fn rns_identity_recall_link_cost(dest_hash: *const u8, len: u32) -> f64 {
     let h = slice_from_raw(dest_hash, len);
     crate::identity::Identity::recall_link_cost(&h).unwrap_or(-1.0)
 }
 
 /// Set the global hop limiter (`0..=128`).
 #[no_mangle]
-pub extern "C" fn rns_transport_set_hop_limiter(limit: u8) {
+pub unsafe extern "C" fn rns_transport_set_hop_limiter(limit: u8) {
     crate::transport::Transport::set_hop_limiter(limit);
 }
 
 /// Block announces matching a destination full name (e.g. `"lxmf.delivery"`) or 20-char hex name hash.
 /// Returns 1 on success, 0 if invalid.
 #[no_mangle]
-pub extern "C" fn rns_transport_block_destination_type(entry: *const c_char) -> i32 {
+pub unsafe extern "C" fn rns_transport_block_destination_type(entry: *const c_char) -> i32 {
     let s = unsafe { cstr_to_string(entry) };
     if crate::transport::Transport::block_destination_type(&s) { 1 } else { 0 }
 }
@@ -961,7 +970,7 @@ pub extern "C" fn rns_transport_block_destination_type(entry: *const c_char) -> 
 /// Allow announces matching a destination full name or 20-char hex name hash when `required_only` is active.
 /// Returns 1 on success, 0 if invalid.
 #[no_mangle]
-pub extern "C" fn rns_transport_allow_destination_type(entry: *const c_char) -> i32 {
+pub unsafe extern "C" fn rns_transport_allow_destination_type(entry: *const c_char) -> i32 {
     let s = unsafe { cstr_to_string(entry) };
     if crate::transport::Transport::allow_destination_type(&s) { 1 } else { 0 }
 }
@@ -969,7 +978,7 @@ pub extern "C" fn rns_transport_allow_destination_type(entry: *const c_char) -> 
 /// Cap parallel stamp-generation worker threads globally (`0` = auto / CPU count).
 /// Useful on mobile/iOS (e.g. Low Power Mode or Network Extension) and Raspberry Pi.
 #[no_mangle]
-pub extern "C" fn rns_stamps_set_max_workers(max_workers: u32) {
+pub unsafe extern "C" fn rns_stamps_set_max_workers(max_workers: u32) {
     let opt = if max_workers == 0 {
         None
     } else {

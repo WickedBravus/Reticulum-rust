@@ -309,13 +309,6 @@ impl PipeInterface {
         *is_running.lock().unwrap() = false;
     }
 
-    /// Get interface description string
-    pub fn to_string(&self) -> String {
-        format!(
-            "PipeInterface[{}]",
-            self.base.name.as_ref().unwrap_or(&"unnamed".to_string())
-        )
-    }
 }
 
 impl Drop for PipeInterface {
@@ -332,7 +325,11 @@ impl Drop for PipeInterface {
 
 impl std::fmt::Display for PipeInterface {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.to_string())
+        write!(
+            f,
+            "PipeInterface[{}]",
+            self.base.name.as_deref().unwrap_or("unnamed")
+        )
     }
 }
 
@@ -385,7 +382,6 @@ mod tests {
             }
             Err(_) => {
                 // If spawn fails in test environment, that's okay
-                assert!(true);
             }
         }
     }

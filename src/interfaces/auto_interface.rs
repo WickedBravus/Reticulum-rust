@@ -177,7 +177,7 @@ impl AutoInterface {
         let suitable_interfaces = interface.configure_interfaces()?;
         if suitable_interfaces == 0 {
             log(
-                &format!("{} could not autoconfigure. This interface currently provides no connectivity.", interface),
+                format!("{} could not autoconfigure. This interface currently provides no connectivity.", interface),
                 crate::LOG_WARNING,
                 false,
                 false,
@@ -299,7 +299,7 @@ impl AutoInterface {
             let link_locals = link_local_map.get(ifname).cloned().unwrap_or_default();
             if link_locals.is_empty() {
                 log(
-                    &format!("{} No link-local IPv6 address configured for {}, skipping interface", self, ifname),
+                    format!("{} No link-local IPv6 address configured for {}, skipping interface", self, ifname),
                     crate::LOG_EXTREME,
                     false,
                     false,
@@ -321,7 +321,7 @@ impl AutoInterface {
             }
 
             log(
-                &format!("{} Selecting link-local address {} for interface {}", self, link_local_addr, ifname),
+                format!("{} Selecting link-local address {} for interface {}", self, link_local_addr, ifname),
                 crate::LOG_EXTREME,
                 false,
                 false,
@@ -329,7 +329,7 @@ impl AutoInterface {
 
             if let Err(err) = self.setup_discovery_sockets(ifname, &link_local_addr) {
                 log(
-                    &format!("{} Could not configure the system interface {} for discovery: {}", self, ifname, err),
+                    format!("{} Could not configure the system interface {} for discovery: {}", self, ifname, err),
                     crate::LOG_ERROR,
                     false,
                     false,
@@ -569,7 +569,7 @@ impl AutoInterface {
     fn should_ignore_interface(&self, ifname: &str) -> bool {
         if !self.allowed_interfaces.is_empty() && !self.allowed_interfaces.contains(&ifname.to_string()) {
             log(
-                &format!("{} ignoring interface {} since it was not allowed", self, ifname),
+                format!("{} ignoring interface {} since it was not allowed", self, ifname),
                 crate::LOG_EXTREME,
                 false,
                 false,
@@ -579,7 +579,7 @@ impl AutoInterface {
 
         if self.ignored_interfaces.contains(&ifname.to_string()) {
             log(
-                &format!("{} ignoring disallowed interface {}", self, ifname),
+                format!("{} ignoring disallowed interface {}", self, ifname),
                 crate::LOG_EXTREME,
                 false,
                 false,
@@ -589,7 +589,7 @@ impl AutoInterface {
 
         if ALL_IGNORE_IFS.contains(&ifname) {
             log(
-                &format!("{} skipping interface {}", self, ifname),
+                format!("{} skipping interface {}", self, ifname),
                 crate::LOG_EXTREME,
                 false,
                 false,
@@ -643,13 +643,13 @@ impl AutoInterface {
         for peer_addr in peers {
             self.remove_peer(&peer_addr);
         }
-        log(&format!("{} detached", self), crate::LOG_VERBOSE, false, false);
+        log(format!("{} detached", self), crate::LOG_VERBOSE, false, false);
     }
 
     pub fn final_init(self: &Arc<Self>) {
         let peering_wait = self.announce_interval * 1.2;
         log(
-            &format!("{} discovering peers for {} seconds...", self, peering_wait),
+            format!("{} discovering peers for {} seconds...", self, peering_wait),
             crate::LOG_VERBOSE,
             false,
             false,
@@ -659,7 +659,7 @@ impl AutoInterface {
         for (ifname, link_local_addr) in adopted_snapshot {
             if let Err(err) = self.start_data_listener(&ifname, &link_local_addr) {
                 log(
-                    &format!("{} Failed to start data listener on {}: {}", self, ifname, err),
+                    format!("{} Failed to start data listener on {}: {}", self, ifname, err),
                     crate::LOG_ERROR,
                     false,
                     false,
@@ -789,7 +789,7 @@ impl AutoInterface {
                         self.add_peer(&src_ip, &ifname);
                     } else {
                         log(
-                            &format!("{} received peering packet on {} from {}, but authentication hash was incorrect.", self, ifname, src_ip),
+                            format!("{} received peering packet on {} from {}, but authentication hash was incorrect.", self, ifname, src_ip),
                             crate::LOG_DEBUG,
                             false,
                             false,
@@ -825,7 +825,7 @@ impl AutoInterface {
                 Ok(ip) => ip,
                 Err(e) => {
                     log(
-                        &format!("{} Invalid peer address {}: {}", self, peer_addr, e),
+                        format!("{} Invalid peer address {}: {}", self, peer_addr, e),
                         crate::LOG_ERROR,
                         false,
                         false,
@@ -857,7 +857,7 @@ impl AutoInterface {
                 Ok(ip) => ip,
                 Err(e) => {
                     log(
-                        &format!("{} Invalid multicast address {}: {}", self, self.mcast_discovery_address, e),
+                        format!("{} Invalid multicast address {}: {}", self, self.mcast_discovery_address, e),
                         crate::LOG_ERROR,
                         false,
                         false,
@@ -882,7 +882,7 @@ impl AutoInterface {
                         let timed_out = timeouts.get(ifname).cloned().unwrap_or(false);
                         if !timed_out {
                             log(
-                                &format!("{} Detected possible carrier loss on {}", self, ifname),
+                                format!("{} Detected possible carrier loss on {}", self, ifname),
                                 crate::LOG_WARNING,
                                 false,
                                 false,
@@ -892,7 +892,7 @@ impl AutoInterface {
                 }
                 Err(err) => {
                     log(
-                        &format!("{} Could not send peer announce on {}: {}", self, ifname, err),
+                        format!("{} Could not send peer announce on {}: {}", self, ifname, err),
                         crate::LOG_WARNING,
                         false,
                         false,
@@ -942,7 +942,7 @@ impl AutoInterface {
                 if let Some(new_addr) = self.find_link_local(&ifname) {
                     if new_addr != old_addr {
                         log(
-                            &format!("Replacing link-local address {} for {} with {}", old_addr, ifname, new_addr),
+                            format!("Replacing link-local address {} for {} with {}", old_addr, ifname, new_addr),
                             crate::LOG_DEBUG,
                             false,
                             false,
@@ -984,7 +984,7 @@ impl AutoInterface {
                     if !prev {
                         self.carrier_changed.store(true, Ordering::SeqCst);
                         log(
-                            &format!("Multicast echo timeout for {}. Carrier lost.", ifname),
+                            format!("Multicast echo timeout for {}. Carrier lost.", ifname),
                             crate::LOG_WARNING,
                             false,
                             false,
@@ -997,7 +997,7 @@ impl AutoInterface {
                     if prev {
                         self.carrier_changed.store(true, Ordering::SeqCst);
                         log(
-                            &format!("{} Carrier recovered on {}", self, ifname),
+                            format!("{} Carrier recovered on {}", self, ifname),
                             crate::LOG_WARNING,
                             false,
                             false,
@@ -1008,7 +1008,7 @@ impl AutoInterface {
 
                 if !multicast_echo_received {
                     log(
-                        &format!("{} No multicast echoes received on {}. The networking hardware or a firewall may be blocking multicast traffic.", self, ifname),
+                        format!("{} No multicast echoes received on {}. The networking hardware or a firewall may be blocking multicast traffic.", self, ifname),
                         crate::LOG_ERROR,
                         false,
                         false,
@@ -1034,7 +1034,7 @@ impl AutoInterface {
         }
         if let Some(ifname) = peer_ifname {
             log(
-                &format!("{} removed peer {} on {}", self, peer_addr, ifname),
+                format!("{} removed peer {} on {}", self, peer_addr, ifname),
                 crate::LOG_DEBUG,
                 false,
                 false,
@@ -1088,7 +1088,7 @@ impl AutoInterface {
                 return;
             } else {
                 log(
-                    &format!("{} received multicast echo on unexpected interface {}", self, ifname),
+                    format!("{} received multicast echo on unexpected interface {}", self, ifname),
                     crate::LOG_WARNING,
                     false,
                     false,
@@ -1164,7 +1164,7 @@ impl AutoInterface {
         Transport::register_auto_interface_peer(cfg);
 
         log(
-            &format!("{} added peer {} on {}", self, addr, ifname),
+            format!("{} added peer {} on {}", self, addr, ifname),
             crate::LOG_DEBUG,
             false,
             false,
@@ -1331,14 +1331,14 @@ impl AutoInterfacePeer {
     pub fn teardown(&mut self) {
         if !self.detached {
             log(
-                &format!("The interface {} experienced an unrecoverable error and is being torn down.", self),
+                format!("The interface {} experienced an unrecoverable error and is being torn down.", self),
                 crate::LOG_ERROR,
                 false,
                 false,
             );
         } else {
             log(
-                &format!("The interface {} is being torn down.", self),
+                format!("The interface {} is being torn down.", self),
                 crate::LOG_VERBOSE,
                 false,
                 false,

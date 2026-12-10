@@ -9,7 +9,7 @@ path = "src/bin/rnsd.rs"
 
 [features]
 default = ["serial", "post-interface"]
-serial = ["dep:serialport", "dep:btleplug", "dep:uuid", "dep:futures"]
+serial = ["dep:serialport", "dep:btleplug", "dep:uuid", "dep:futures", "dep:tokio"]
 post-interface = ["dep:reqwest", "dep:base64", "dep:serde_json"]
 # Phone-to-RTNode Bluetooth LE (Prns native protocol, central side); the
 # phone apps drive the radio. Off by default: rnsd and rfed never use it.
@@ -49,9 +49,8 @@ libc = "0.2"
 rusqlite = { version = "0.31", features = ["bundled"] }
 socket2 = "0.5"
 if-addrs = { version = "0.10", features = ["link-local"] }
-windows-sys = { version = "0.52", features = ["Win32_NetworkManagement_IpHelper", "Win32_Foundation"] }
 serialport = { version = "4.3", optional = true }
-tokio = { version = "1.37", features = ["rt-multi-thread", "macros", "sync", "time"] }
+tokio = { version = "1.37", features = ["rt-multi-thread", "macros", "sync", "time"], optional = true }
 btleplug = { version = "0.11", optional = true }
 uuid = { version = "1.7", optional = true }
 futures = { version = "0.3", optional = true }
@@ -68,5 +67,14 @@ pyo3 = { version = "0.21", features = ["auto-initialize"] }
 # prns-ble/ is its own package (the Prns authors' protocol, their license);
 # one workspace so both share a target directory and `cargo test --workspace`
 # runs both.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.52", features = ["Win32_NetworkManagement_IpHelper", "Win32_Foundation"] }
+
+[lints.clippy]
+# Upstream Python-RNS port preserves reference constructor arities and callback types.
+too_many_arguments = "allow"
+type_complexity = "allow"
+field_reassign_with_default = "allow"
+
 [workspace]
 members = ["prns-ble"]

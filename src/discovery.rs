@@ -277,7 +277,7 @@ impl InterfaceAnnouncer {
             match Self::job_tick(&stamp_cache, &last_announce_times) {
                 Ok(_) => {}
                 Err(e) => {
-                    log(&format!("Error while preparing interface discovery announces: {}", e), 
+                    log(format!("Error while preparing interface discovery announces: {}", e), 
                         crate::LOG_ERROR, false, false);
                 }
             }
@@ -332,16 +332,16 @@ impl InterfaceAnnouncer {
         due_interfaces.sort_by(|a, b| b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal));
         
         if let Some((name, interface, _)) = due_interfaces.first() {
-            log(&format!("Preparing interface discovery announce for {}", name), 
+            log(format!("Preparing interface discovery announce for {}", name), 
                 LOG_DEBUG, false, false);
             
-            if let Some(app_data) = Self::get_interface_announce_data(&interface, stamp_cache) {
-                log(&format!("Sending interface discovery announce for {} with {}B payload", 
+            if let Some(app_data) = Self::get_interface_announce_data(interface, stamp_cache) {
+                log(format!("Sending interface discovery announce for {} with {}B payload", 
                     name, app_data.len()), LOG_DEBUG, false, false);
                 
                 // Get transport identity and announce via discovery destination
                 if let Err(e) = Self::send_discovery_announce(&app_data) {
-                    log(&format!("Failed to send discovery announce: {}", e), 
+                    log(format!("Failed to send discovery announce: {}", e), 
                         crate::LOG_ERROR, false, false);
                 } else {
                     // Update last announce time
@@ -349,7 +349,7 @@ impl InterfaceAnnouncer {
                     last_times.insert(name.clone(), now);
                 }
             } else {
-                log(&format!("Could not generate interface discovery announce data for {}", name), 
+                log(format!("Could not generate interface discovery announce data for {}", name), 
                     crate::LOG_ERROR, false, false);
             }
         }
@@ -397,7 +397,7 @@ impl InterfaceAnnouncer {
     }
     
     fn sanitize(in_str: &str) -> String {
-        in_str.replace('\n', "").replace('\r', "").trim().to_string()
+        in_str.replace(['\n', '\r'], "").trim().to_string()
     }
     
     /// Generate announcement data for an interface
@@ -453,7 +453,7 @@ impl InterfaceAnnouncer {
             
             // Simple validation - check if it's an IP or hostname
             if !is_ip_address(&reachable) && !is_hostname(&reachable) {
-                log(&format!("The configured reachable_on parameter \"{}\" for {} is not a valid IP address or hostname",
+                log(format!("The configured reachable_on parameter \"{}\" for {} is not a valid IP address or hostname",
                     reachable, interface.name), crate::LOG_ERROR, false, false);
                 log("Aborting discovery announce", crate::LOG_ERROR, false, false);
                 return None;
@@ -533,6 +533,12 @@ impl InterfaceAnnouncer {
         let mut result = vec![flags];
         result.extend_from_slice(&payload);
         Some(result)
+    }
+}
+
+impl Default for InterfaceAnnouncer {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -620,7 +626,7 @@ impl InterfaceAnnounceHandler {
     /// Process a received announce
     pub fn received_announce(&self, destination_hash: &[u8], announced_identity: &Identity, app_data: &[u8]) {
         if let Err(e) = self.decode_announce(destination_hash, announced_identity, app_data) {
-            log(&format!("An error occurred while trying to decode discovered interface. The contained exception was: {}", e),
+            log(format!("An error occurred while trying to decode discovered interface. The contained exception was: {}", e),
                 LOG_DEBUG, false, false);
         }
     }
@@ -629,7 +635,7 @@ impl InterfaceAnnounceHandler {
         let network_id = announced_identity.hash.clone().unwrap_or_default();
         let discovery_sources = crate::reticulum::interface_discovery_sources();
         if !discovery_sources.is_empty() && !discovery_sources.contains(&network_id) {
-            log(&format!("Interface discovered from non-authorized network identity {}, ignoring", crate::prettyhexrep(&network_id)),
+            log(format!("Interface discovered from non-authorized network identity {}, ignoring", crate::prettyhexrep(&network_id)),
                 LOG_DEBUG, false, false);
             return Ok(());
         }
@@ -714,7 +720,7 @@ impl InterfaceAnnounceHandler {
                      workblock (iterated digest instead of HKDF/universal workblock)",
                     LOG_WARNING, false, false);
             } else {
-                log(&format!("Ignored discovered interface with insufficient stamp value {}", check.value),
+                log(format!("Ignored discovered interface with insufficient stamp value {}", check.value),
                     LOG_DEBUG, false, false);
             }
             let mut invalid = self.invalid_cache.lock().unwrap();
@@ -1276,14 +1282,14 @@ impl InterfaceDiscovery {
         let entries = match std::fs::read_dir(&self.storagepath) {
             Ok(entries) => entries,
             Err(e) => {
-                log(&format!("Could not list discovered interfaces in {:?}: {}", self.storagepath, e), LOG_WARNING, false, false);
+                log(format!("Could not list discovered interfaces in {:?}: {}", self.storagepath, e), LOG_WARNING, false, false);
                 return discovered_interfaces;
             }
         };
 
         for entry in entries.flatten() {
             let filepath = entry.path();
-            if filepath.extension().map_or(false, |ext| ext == "tmp") {
+            if filepath.extension().is_some_and(|ext| ext == "tmp") {
                 continue;
             }
             let loaded = {
@@ -1296,23 +1302,15 @@ impl InterfaceDiscovery {
                 let heard_delta = now - info.last_heard.unwrap_or(0.0);
                 info.name = InterfaceAnnounceHandler::sanitize_name(&info.name).unwrap_or_default();
                 let not_hex = |field: &str| format!("{} is not hex", field);
-                let should_remove = if heard_delta > Self::THRESHOLD_REMOVE as f64
+                let should_remove = heard_delta > Self::THRESHOLD_REMOVE as f64
                     || info.transport_id.is_empty()
                     || info.network_id.is_empty()
-                {
-                    true
-                } else if !discovery_sources.is_empty()
-                    && !discovery_sources.contains(&hex_decode(&info.network_id).ok_or_else(|| not_hex("network_id"))?)
-                {
-                    true
-                } else if !Self::DISCOVERABLE_TYPES.contains(&info.interface_type.as_str())
+                    || (!discovery_sources.is_empty()
+                        && !discovery_sources.contains(&hex_decode(&info.network_id).ok_or_else(|| not_hex("network_id"))?))
+                    || !Self::DISCOVERABLE_TYPES.contains(&info.interface_type.as_str())
                     || blackholed_identities.contains(&hex_decode(&info.network_id).ok_or_else(|| not_hex("network_id"))?)
                     || blackholed_identities.contains(&hex_decode(&info.transport_id).ok_or_else(|| not_hex("transport_id"))?)
-                {
-                    true
-                } else {
-                    info.reachable_on.as_deref().map_or(false, |r| !(is_ip_address(r) || is_hostname(r)))
-                };
+                    || info.reachable_on.as_deref().is_some_and(|r| !(is_ip_address(r) || is_hostname(r)));
                 Ok((info, heard_delta, should_remove))
             });
             let (mut info, heard_delta) = match checked {
@@ -1322,8 +1320,8 @@ impl InterfaceDiscovery {
                 }
                 Ok((info, heard_delta, false)) => (info, heard_delta),
                 Err(e) => {
-                    log(&format!("Error while loading discovered interface data: {}", e), LOG_WARNING, false, false);
-                    log(&format!("The interface data file {:?} may be corrupt", filepath), LOG_WARNING, false, false);
+                    log(format!("Error while loading discovered interface data: {}", e), LOG_WARNING, false, false);
+                    log(format!("The interface data file {:?} may be corrupt", filepath), LOG_WARNING, false, false);
                     continue;
                 }
             };
@@ -1370,7 +1368,7 @@ impl InterfaceDiscovery {
             }
         };
         let ms = if info.hops == 1 { "" } else { "s" };
-        log(&format!("Discovered {} {} hop{} away with stamp value {}: {}",
+        log(format!("Discovered {} {} hop{} away with stamp value {}: {}",
             info.interface_type, info.hops, ms, info.value, info.name), LOG_DEBUG, false, false);
 
         let filepath = self.storagepath.join(crate::hexrep(&discovery_hash, false));
@@ -1395,7 +1393,7 @@ impl InterfaceDiscovery {
                 info.heard_count = Some(heard_count.unwrap_or(0) + 1);
             }
             if let Err(e) = write_info(&filepath, &info) {
-                log(&format!("Error while persisting discovered interface data: {}", e), LOG_ERROR, false, false);
+                log(format!("Error while persisting discovered interface data: {}", e), LOG_ERROR, false, false);
                 return;
             }
         }
@@ -1423,7 +1421,7 @@ impl InterfaceDiscovery {
                 .spawn(move || discovery.monitor_job());
             if let Err(e) = started {
                 self.monitoring_autoconnects.store(false, Ordering::SeqCst);
-                log(&format!("Could not start the auto-connect monitor: {}", e), LOG_ERROR, false, false);
+                log(format!("Could not start the auto-connect monitor: {}", e), LOG_ERROR, false, false);
             }
         }
     }
@@ -1464,16 +1462,16 @@ impl InterfaceDiscovery {
             for (entry, watch) in autoconnects.monitored.iter_mut().zip(&pass.watches) {
                 match watch {
                     Watch::Reconnected => {
-                        log(&format!("Auto-discovered interface {} reconnected", entry.repr), LOG_NOTICE, false, false);
+                        log(format!("Auto-discovered interface {} reconnected", entry.repr), LOG_NOTICE, false, false);
                         entry.down_since = None;
                     }
                     Watch::Disconnected => {
-                        log(&format!("Auto-discovered interface {} disconnected", entry.repr), LOG_DEBUG, false, false);
+                        log(format!("Auto-discovered interface {} disconnected", entry.repr), LOG_DEBUG, false, false);
                         entry.down_since = Some(now);
                     }
                     Watch::Detach => {
                         let down_for = now - entry.down_since.unwrap_or(now);
-                        log(&format!("Auto-discovered interface {} has been down for {}, detaching",
+                        log(format!("Auto-discovered interface {} has been down for {}, detaching",
                             entry.repr, crate::prettytime(down_for, false, false)), LOG_DEBUG, false, false);
                         detached.push(entry.name.clone());
                     }
@@ -1485,7 +1483,7 @@ impl InterfaceDiscovery {
 
         if pass.teardown_bootstrap {
             for (_, repr) in &bootstrap {
-                log(&format!("Tearing down bootstrap-only {} since target connected auto-discovered interface count has been reached", repr),
+                log(format!("Tearing down bootstrap-only {} since target connected auto-discovered interface count has been reached", repr),
                     LOG_INFO, false, false);
             }
         }
@@ -1511,7 +1509,7 @@ impl InterfaceDiscovery {
         if pass.teardown_bootstrap {
             let names: Vec<String> = bootstrap.into_iter().map(|(name, _)| name).collect();
             for name in crate::reticulum::Reticulum::teardown_interfaces(&names) {
-                log(&format!("Bootstrap-only interface {} could not be torn down on this pass", name), LOG_DEBUG, false, false);
+                log(format!("Bootstrap-only interface {} could not be torn down on this pass", name), LOG_DEBUG, false, false);
             }
         }
     }
@@ -1525,7 +1523,7 @@ impl InterfaceDiscovery {
             None => return,
         };
         if !try_detach(&autoconnects.monitored[position].interface) {
-            log(&format!("Auto-discovered interface {} is busy, detaching on the next pass",
+            log(format!("Auto-discovered interface {} is busy, detaching on the next pass",
                 autoconnects.monitored[position].repr), LOG_DEBUG, false, false);
             return;
         }
@@ -1538,8 +1536,7 @@ impl InterfaceDiscovery {
     /// Sanitize strings by removing newlines and carriage returns
     pub fn sanitize(&self, in_str: &str) -> String {
         in_str
-            .replace('\n', "")
-            .replace('\r', "")
+            .replace(['\n', '\r'], "")
             .trim()
             .to_string()
     }
@@ -1605,7 +1602,7 @@ impl InterfaceDiscovery {
     /// Autoconnect to a specific discovered interface
     pub fn autoconnect(self: &Arc<Self>, info: &InterfaceInfo) {
         if let Err(e) = self.try_autoconnect(info) {
-            log(&format!("Error while auto-connecting discovered interface: {}", e), LOG_ERROR, false, false);
+            log(format!("Error while auto-connecting discovered interface: {}", e), LOG_ERROR, false, false);
         }
     }
 
@@ -1624,7 +1621,7 @@ impl InterfaceDiscovery {
                 return Ok(());
             }
             if Self::exists_in(&autoconnects, info, &endpoint_hash) {
-                log(&format!("Discovered {} already exists, not auto-connecting", interface_type), LOG_DEBUG, false, false);
+                log(format!("Discovered {} already exists, not auto-connecting", interface_type), LOG_DEBUG, false, false);
                 return Ok(());
             }
             let address = info.reachable_on.clone().ok_or("the discovered interface has no reachable_on")?;
@@ -1632,7 +1629,7 @@ impl InterfaceDiscovery {
                 return Ok(());
             }
             if is_ip_address(&address) && is_invalid_ip_address(&address) {
-                log(&format!("Not auto-connecting discovered interface with invalid IP address: {}", address), LOG_DEBUG, false, false);
+                log(format!("Not auto-connecting discovered interface with invalid IP address: {}", address), LOG_DEBUG, false, false);
                 return Ok(());
             }
             // The reference lists TCPServerInterface as auto-connectable but
@@ -1676,7 +1673,7 @@ impl InterfaceDiscovery {
         config.insert("target_host".to_string(), address.to_string());
         config.insert("target_port".to_string(), port.to_string());
         let interface = TcpClientInterface::new(&config)?;
-        log(&format!("Auto-connecting discovered {} {}", info.interface_type, name), LOG_NOTICE, false, false);
+        log(format!("Auto-connecting discovered {} {}", info.interface_type, name), LOG_NOTICE, false, false);
 
         let transport_enabled = crate::reticulum::transport_enabled();
         let mode = crate::reticulum::autoconnect_interface_mode().unwrap_or(if transport_enabled {
@@ -1748,7 +1745,7 @@ impl InterfaceDiscovery {
 }
 
 fn hex_decode(hex: &str) -> Option<Vec<u8>> {
-    if hex.len() % 2 != 0 {
+    if !hex.len().is_multiple_of(2) {
         return None;
     }
     (0..hex.len())
@@ -1767,7 +1764,7 @@ pub struct BlackholeUpdater {
 impl BlackholeUpdater {
     pub const INITIAL_WAIT: u64 = 20;
     pub const JOB_INTERVAL: u64 = 60;
-    pub const UPDATE_INTERVAL: u64 = 1 * 60 * 60;  // 1 hour
+    pub const UPDATE_INTERVAL: u64 = 60 * 60;  // 1 hour
     pub const SOURCE_TIMEOUT: u64 = 25;
     
     pub fn new() -> Self {
@@ -1824,6 +1821,12 @@ impl BlackholeUpdater {
             
             thread::sleep(job_interval);
         }
+    }
+}
+
+impl Default for BlackholeUpdater {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -1977,8 +1980,8 @@ mod tests {
             cache.insert(i.to_be_bytes().to_vec(), check.clone());
         }
         assert_eq!(cache.entries.len(), InterfaceAnnounceHandler::VALID_CACHE_MAX);
-        assert!(!cache.entries.contains_key(&0u32.to_be_bytes().to_vec()));
-        assert!(cache.entries.contains_key(&1u32.to_be_bytes().to_vec()));
+        assert!(!cache.entries.contains_key(0u32.to_be_bytes().as_slice()));
+        assert!(cache.entries.contains_key(1u32.to_be_bytes().as_slice()));
     }
 
     #[test]

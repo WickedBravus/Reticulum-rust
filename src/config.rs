@@ -63,6 +63,7 @@ impl Config {
         Ok(Self::from_str(&content))
     }
 
+    #[allow(clippy::should_implement_trait)]
     pub fn from_str(content: &str) -> Self {
         let mut cfg = Config::default();
         let mut current_section: Option<String> = None;

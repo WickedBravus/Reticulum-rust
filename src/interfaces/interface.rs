@@ -234,7 +234,7 @@ impl Interface {
 
     /// Get the hash of this interface
     pub fn get_hash(&self) -> Vec<u8> {
-        let interface_str = self.name.as_ref().map(|n| n.as_str()).unwrap_or("unnamed");
+        let interface_str = self.name.as_deref().unwrap_or("unnamed");
         Identity::full_hash(interface_str.as_bytes())
     }
 
@@ -319,9 +319,9 @@ impl Interface {
 
     /// Hold an announce packet during ingress limiting
     pub fn hold_announce(&mut self, destination_hash: Vec<u8>, announce_packet: Vec<u8>) {
-        if self.held_announces.contains_key(&destination_hash) {
-            self.held_announces.insert(destination_hash, announce_packet);
-        } else if self.held_announces.len() < self.ic_max_held_announces {
+        if self.held_announces.contains_key(&destination_hash)
+            || self.held_announces.len() < self.ic_max_held_announces
+        {
             self.held_announces.insert(destination_hash, announce_packet);
         }
     }

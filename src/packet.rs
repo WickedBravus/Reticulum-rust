@@ -100,8 +100,7 @@ impl Packet {
         create_receipt: bool,
         context_flag: u8,
     ) -> Self {
-        if destination.is_some() {
-            let dest = destination.as_ref().unwrap();
+        if let Some(dest) = destination.as_ref() {
             let mut packet = Packet {
                 hops: 0,
                 header_type,
@@ -231,11 +230,7 @@ impl Packet {
             let transport_id = self.transport_id.clone().ok_or("Packet with header type 2 must have a transport ID")?;
             header.extend_from_slice(&transport_id);
             header.extend_from_slice(&destination.hash);
-            if self.packet_type == ANNOUNCE {
-                self.ciphertext = Some(self.data.clone());
-            } else {
-                self.ciphertext = Some(self.data.clone());
-            }
+            self.ciphertext = Some(self.data.clone());
         }
 
         header.push(self.context);
@@ -331,7 +326,7 @@ impl Packet {
     /// reference does.
     fn malformed(reason: &str) -> bool {
         log(
-            &format!("Received malformed packet, dropping it. The contained exception was: {}", reason),
+            format!("Received malformed packet, dropping it. The contained exception was: {}", reason),
             crate::LOG_DEBUG,
             false,
             false,
@@ -359,7 +354,7 @@ impl Packet {
         // Refuse to put a packet on the wire that no receiver would accept.
         if self.hops >= crate::transport::PATHFINDER_M {
             log(
-                &format!("Refusing to send packet with hop count {} at or beyond PATHFINDER_M", self.hops),
+                format!("Refusing to send packet with hop count {} at or beyond PATHFINDER_M", self.hops),
                 crate::LOG_DEBUG,
                 false,
                 false,
@@ -382,7 +377,7 @@ impl Packet {
             // routine: on the gateway (2026-11-10, ~170 a minute) every one was
             // a path request discovery made on the shared-instance server,
             // which is online but cannot send (OUT=False), as in the reference.
-            log(&format!("No interfaces could process the outbound {}", self.unsent_detail(caller)), LOG_DEBUG, false, false);
+            log(format!("No interfaces could process the outbound {}", self.unsent_detail(caller)), LOG_DEBUG, false, false);
             Ok(None)
         }
     }
@@ -423,7 +418,7 @@ impl Packet {
         } else {
             self.sent = false;
             self.receipt = None;
-            log(&format!("Re-send failed. No interfaces could process the outbound {}", self.unsent_detail(caller)), LOG_WARNING, false, false);
+            log(format!("Re-send failed. No interfaces could process the outbound {}", self.unsent_detail(caller)), LOG_WARNING, false, false);
             Ok(None)
         }
     }
@@ -551,7 +546,7 @@ impl Packet {
             FLAG_UNSET,
         );
 
-        crate::log(&format!(
+        crate::log(format!(
             "prove_packet hash={} interface={:?} proof_len={}",
             crate::hexrep(packet_hash, false),
             self.receiving_interface,
@@ -793,7 +788,7 @@ impl PacketReceipt {
             }
             if inner.status == PacketReceipt::FAILED {
                 crate::log(
-                    &format!(
+                    format!(
                         "Receipt {} proved after its timeout ({:.3}s after sending) — delivered late",
                         crate::hexrep(&self.hash, false),
                         now_seconds() - inner.sent_at
@@ -924,7 +919,7 @@ impl PacketReceipt {
             if inner.timeout == -1.0 {
                 inner.status = PacketReceipt::CULLED;
             } else {
-                crate::log(&format!("Receipt TIMEOUT hash={} timeout={:.3}s age={:.3}s",
+                crate::log(format!("Receipt TIMEOUT hash={} timeout={:.3}s age={:.3}s",
                     crate::hexrep(&self.hash, false), inner.timeout, age), crate::LOG_WARNING, false, false);
                 inner.status = PacketReceipt::FAILED;
             }
@@ -1063,7 +1058,7 @@ mod tests {
         let mut raw = vec![0u8, hops];
         raw.extend_from_slice(&[0xAB; DST_LEN]);
         raw.push(NONE);
-        raw.extend(std::iter::repeat(0x5Au8).take(data_len));
+        raw.extend(std::iter::repeat_n(0x5Au8, data_len));
         raw
     }
 

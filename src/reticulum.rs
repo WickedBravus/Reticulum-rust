@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 pub const MTU: usize = 500;
 pub const TRUNCATED_HASHLENGTH: usize = 128;
 
-pub const HEADER_MINSIZE: usize = 2 + 1 + (TRUNCATED_HASHLENGTH / 8) * 1;
+pub const HEADER_MINSIZE: usize = 2 + 1 + (TRUNCATED_HASHLENGTH / 8);
 pub const HEADER_MAXSIZE: usize = 2 + 1 + (TRUNCATED_HASHLENGTH / 8) * 2;
 pub const IFAC_MIN_SIZE: usize = 1;
 pub const IFAC_SALT: [u8; 32] = [
@@ -83,10 +83,28 @@ impl Default for PathConfig {
 }
 
 fn handle_rpc_connection(stream: &mut RpcStream, rpc_key: &[u8]) {
-    let auth_payload = match Reticulum::read_frame(stream) {
-        Ok(payload) => payload,
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(20)));
+    let mut len_buf = [0u8; 4];
+    let first_len = match std::io::Read::read_exact(stream, &mut len_buf) {
+        Ok(()) => u32::from_be_bytes(len_buf) as usize,
+        Err(e)
+            if e.kind() == std::io::ErrorKind::WouldBlock
+                || e.kind() == std::io::ErrorKind::TimedOut =>
+        {
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+            crate::py_rpc::handle_python_rpc(stream, rpc_key);
+            return;
+        }
         Err(_) => return,
     };
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    if first_len > 16 * 1024 * 1024 {
+        return;
+    }
+    let mut auth_payload = vec![0u8; first_len];
+    if std::io::Read::read_exact(stream, &mut auth_payload).is_err() {
+        return;
+    }
 
     let auth = match from_slice::<Vec<u8>>(&auth_payload) {
         Ok(auth) => auth,
@@ -294,17 +312,35 @@ enum RpcStream {
 }
 
 impl RpcStream {
-    fn read_exact(&mut self, buf: &mut [u8]) -> std::io::Result<()> {
+    fn set_read_timeout(&self, dur: Option<Duration>) -> std::io::Result<()> {
         match self {
-            RpcStream::Tcp(stream) => stream.read_exact(buf),
-            RpcStream::Unix(stream) => stream.read_exact(buf),
+            RpcStream::Tcp(stream) => stream.set_read_timeout(dur),
+            RpcStream::Unix(stream) => stream.set_read_timeout(dur),
+        }
+    }
+}
+
+impl std::io::Read for RpcStream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            RpcStream::Tcp(stream) => stream.read(buf),
+            RpcStream::Unix(stream) => stream.read(buf),
+        }
+    }
+}
+
+impl std::io::Write for RpcStream {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            RpcStream::Tcp(stream) => stream.write(buf),
+            RpcStream::Unix(stream) => stream.write(buf),
         }
     }
 
-    fn write_all(&mut self, buf: &[u8]) -> std::io::Result<()> {
+    fn flush(&mut self) -> std::io::Result<()> {
         match self {
-            RpcStream::Tcp(stream) => stream.write_all(buf),
-            RpcStream::Unix(stream) => stream.write_all(buf),
+            RpcStream::Tcp(stream) => stream.flush(),
+            RpcStream::Unix(stream) => stream.flush(),
         }
     }
 }
@@ -405,12 +441,11 @@ impl Reticulum {
         let mut dropped = 0;
         for (dest_hash, deque) in snapshot.path_table {
             for entry in deque {
-                if entry.next_hop == transport_hash {
-                    if crate::transport::Transport::expire_path(&dest_hash) {
+                if entry.next_hop == transport_hash
+                    && crate::transport::Transport::expire_path(&dest_hash) {
                         dropped += 1;
                         break; // expire_path removes the entire dest, no need to check remaining entries
                     }
-                }
             }
         }
         dropped
@@ -455,7 +490,14 @@ impl Reticulum {
 
     fn rpc_socket_path(&self) -> Option<String> {
         let name = self.local_socket_path.as_deref().unwrap_or("default");
-        Some(self.config_dir.join(format!("rns_{}_rpc.sock", name)).to_string_lossy().to_string())
+        #[cfg(target_os = "linux")]
+        {
+            Some(format!("\0rns/{}/rpc", name))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Some(self.config_dir.join(format!("rns_{}_rpc.sock", name)).to_string_lossy().to_string())
+        }
     }
 
     fn write_frame(stream: &mut RpcStream, data: &[u8]) -> std::io::Result<()> {
@@ -479,7 +521,7 @@ impl Reticulum {
     fn rpc_call(&self, request: RpcRequest) -> Option<RpcResponse> {
         let mut stream = if self.use_af_unix {
             let path = self.rpc_socket_path()?;
-            let socket = UnixStream::connect(path).ok()?;
+            let socket = crate::interfaces::local_interface::connect_unix_socket(&path).ok()?;
             RpcStream::Unix(socket)
         } else {
             let addr = format!("127.0.0.1:{}", self.local_control_port);
@@ -932,12 +974,7 @@ impl Reticulum {
                     if let Some(verbosity) = self.requested_verbosity {
                         loglevel += verbosity;
                     }
-                    if loglevel < 0 {
-                        loglevel = 0;
-                    }
-                    if loglevel > 7 {
-                        loglevel = 7;
-                    }
+                    loglevel = loglevel.clamp(0, 7);
                     crate::set_loglevel(loglevel);
                 }
             }
@@ -961,12 +998,7 @@ impl Reticulum {
             if let Some(verbosity) = self.requested_verbosity {
                 loglevel += verbosity;
             }
-            if loglevel < crate::LOG_CRITICAL {
-                loglevel = crate::LOG_CRITICAL;
-            }
-            if loglevel > crate::LOG_EXTREME {
-                loglevel = crate::LOG_EXTREME;
-            }
+            loglevel = loglevel.clamp(crate::LOG_CRITICAL, crate::LOG_EXTREME);
             crate::set_loglevel(loglevel);
         }
 
@@ -975,7 +1007,7 @@ impl Reticulum {
         // that silently does not do what its operator configured.
         for (line_number, text) in self.config.discarded() {
             log(
-                &format!(
+                format!(
                     "Config {} line {}: `{}` is outside every [section] and has been IGNORED. \
                      Settings such as enable_transport belong under [reticulum].",
                     self.config_path.display(), line_number, text,
@@ -1217,11 +1249,7 @@ impl Reticulum {
 
     fn configure_shared_instance_defaults(&mut self) {
         if supports_af_unix() {
-            if self.shared_instance_type.as_deref() == Some("tcp") {
-                self.use_af_unix = false;
-            } else {
-                self.use_af_unix = true;
-            }
+            self.use_af_unix = self.shared_instance_type.as_deref() != Some("tcp");
         } else {
             self.shared_instance_type = Some("tcp".to_string());
             self.use_af_unix = false;
@@ -1396,8 +1424,15 @@ impl Reticulum {
 
     fn local_socket_full_path(&self, instance_name: &str) -> String {
         let name = if instance_name.is_empty() { "default" } else { instance_name };
-        let filename = format!("rns_{}.sock", name);
-        self.config_dir.join(filename).to_string_lossy().to_string()
+        #[cfg(target_os = "linux")]
+        {
+            format!("\0rns/{}", name)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let filename = format!("rns_{}.sock", name);
+            self.config_dir.join(filename).to_string_lossy().to_string()
+        }
     }
 
     fn start_rpc_listener(&self) {
@@ -1413,16 +1448,11 @@ impl Reticulum {
         thread::spawn(move || {
             if use_af_unix {
                 if let Some(path) = socket_path {
-                    let path_buf = PathBuf::from(&path);
-                    if path_buf.exists() {
-                        let _ = fs::remove_file(&path_buf);
-                    }
-
-                    let listener = match UnixListener::bind(&path) {
+                    let listener = match crate::interfaces::local_interface::bind_unix_socket(&path) {
                         Ok(listener) => listener,
                         Err(err) => {
                             log(
-                                &format!("Failed to bind RPC Unix socket {}: {}", path, err),
+                                format!("Failed to bind RPC Unix socket {}: {}", path, err),
                                 LOG_ERROR,
                                 false,
                                 false,
@@ -1431,14 +1461,12 @@ impl Reticulum {
                         }
                     };
 
-                    for stream in listener.incoming() {
-                        if let Ok(stream) = stream {
-                            let key = rpc_key.clone();
-                            thread::spawn(move || {
-                                let mut rpc_stream = RpcStream::Unix(stream);
-                                handle_rpc_connection(&mut rpc_stream, &key);
-                            });
-                        }
+                    for stream in listener.incoming().flatten() {
+                        let key = rpc_key.clone();
+                        thread::spawn(move || {
+                            let mut rpc_stream = RpcStream::Unix(stream);
+                            handle_rpc_connection(&mut rpc_stream, &key);
+                        });
                     }
                 }
             } else {
@@ -1447,7 +1475,7 @@ impl Reticulum {
                     Ok(listener) => listener,
                     Err(err) => {
                         log(
-                            &format!("Failed to bind RPC TCP listener {}: {}", addr, err),
+                            format!("Failed to bind RPC TCP listener {}: {}", addr, err),
                             LOG_ERROR,
                             false,
                             false,
@@ -1456,14 +1484,12 @@ impl Reticulum {
                     }
                 };
 
-                for stream in listener.incoming() {
-                    if let Ok(stream) = stream {
-                        let key = rpc_key.clone();
-                        thread::spawn(move || {
-                            let mut rpc_stream = RpcStream::Tcp(stream);
-                            handle_rpc_connection(&mut rpc_stream, &key);
-                        });
-                    }
+                for stream in listener.incoming().flatten() {
+                    let key = rpc_key.clone();
+                    thread::spawn(move || {
+                        let mut rpc_stream = RpcStream::Tcp(stream);
+                        handle_rpc_connection(&mut rpc_stream, &key);
+                    });
                 }
             }
         });
@@ -1766,7 +1792,7 @@ impl Reticulum {
         let config_map = Self::interface_config_map(config, name);
 
         if !Self::interface_enabled(config) {
-            log(&format!("Skipping disabled interface \"{}\"", name), LOG_DEBUG, false, false);
+            log(format!("Skipping disabled interface \"{}\"", name), LOG_DEBUG, false, false);
             return;
         }
 
@@ -1946,7 +1972,7 @@ impl Reticulum {
                         }
                         Err(err) => {
                             log(
-                                &format!("Failed to create UDP interface {}: {}", name, err),
+                                format!("Failed to create UDP interface {}: {}", name, err),
                                 LOG_ERROR,
                                 false,
                                 false,
@@ -1969,7 +1995,7 @@ impl Reticulum {
                         }
                         Err(err) => {
                             log(
-                                &format!("Failed to create TCP server interface {}: {}", name, err),
+                                format!("Failed to create TCP server interface {}: {}", name, err),
                                 LOG_ERROR,
                                 false,
                                 false,
@@ -1992,7 +2018,7 @@ impl Reticulum {
                         }
                         Err(err) => {
                             log(
-                                &format!("Failed to create TCP client interface {}: {}", name, err),
+                                format!("Failed to create TCP client interface {}: {}", name, err),
                                 LOG_ERROR,
                                 false,
                                 false,
@@ -2028,7 +2054,7 @@ impl Reticulum {
                         }
                         Err(err) => {
                             log(
-                                &format!("Failed to create pipe interface {}: {}", name, err),
+                                format!("Failed to create pipe interface {}: {}", name, err),
                                 LOG_ERROR,
                                 false,
                                 false,
@@ -2199,7 +2225,7 @@ impl Reticulum {
                         }
                         Err(err) => {
                             log(
-                                &format!("Failed to create Backbone interface {}: {}", name, err),
+                                format!("Failed to create Backbone interface {}: {}", name, err),
                                 LOG_ERROR,
                                 false,
                                 false,
@@ -2242,7 +2268,7 @@ impl Reticulum {
                         }
                         Err(err) => {
                             log(
-                                &format!("Failed to create BackboneClient interface {}: {}", name, err),
+                                format!("Failed to create BackboneClient interface {}: {}", name, err),
                                 LOG_ERROR,
                                 false,
                                 false,
@@ -2288,7 +2314,7 @@ impl Reticulum {
                         }
                         Err(err) => {
                             log(
-                                &format!("Failed to create AutoInterface {}: {}", name, err),
+                                format!("Failed to create AutoInterface {}: {}", name, err),
                                 LOG_ERROR,
                                 false,
                                 false,
@@ -2337,7 +2363,7 @@ impl Reticulum {
                 #[cfg(not(feature = "post-interface"))]
                 "PostInterface" => {
                     log(
-                        &format!("PostInterface not available — rebuild with `--features post-interface` to enable"),
+                        "PostInterface not available — rebuild with `--features post-interface` to enable",
                         LOG_ERROR,
                         false,
                         false,
@@ -2345,7 +2371,7 @@ impl Reticulum {
                 }
                 _ => {
                     log(
-                        &format!(
+                        format!(
                             "Unsupported interface type \"{}\" for interface \"{}\"",
                             typ, name
                         ),
@@ -2360,7 +2386,7 @@ impl Reticulum {
                         false,
                     );
                     log(
-                        &format!("Interface \"{}\" will not be loaded", name),
+                        format!("Interface \"{}\" will not be loaded", name),
                         LOG_WARNING,
                         false,
                         false,
@@ -2409,7 +2435,7 @@ impl Reticulum {
             }
             if updated > 0 {
                 log(
-                    &format!("Updated keepalive to {}s on {} link(s)", link_keepalive, updated),
+                    format!("Updated keepalive to {}s on {} link(s)", link_keepalive, updated),
                     LOG_DEBUG,
                     false,
                     false,
@@ -2426,7 +2452,7 @@ impl Reticulum {
         }
 
         log(
-            &format!("Keepalive interval set to {}s (link={}s stale={}s tcp_probe={}s)",
+            format!("Keepalive interval set to {}s (link={}s stale={}s tcp_probe={}s)",
                 secs, link_keepalive, link_stale_time, tcp_probe_after),
             LOG_VERBOSE,
             false,
@@ -2648,7 +2674,7 @@ fn clean_caches(resource_path: &Path, cache_path: &Path) {
 fn hex_to_bytes(value: &str) -> Option<Vec<u8>> {
     let mut out = Vec::new();
     let bytes = value.as_bytes();
-    if bytes.len() % 2 != 0 {
+    if !bytes.len().is_multiple_of(2) {
         return None;
     }
     let mut i = 0;
@@ -2688,7 +2714,7 @@ fn parse_interface_mode(config: &ConfigSection, interface_type: &str, ignore_war
 
         if !ignore_warnings {
             log(
-                &format!("Discovery enabled on interface {} without gateway/AP mode. Auto-configured mode.", interface_type),
+                format!("Discovery enabled on interface {} without gateway/AP mode. Auto-configured mode.", interface_type),
                 LOG_NOTICE,
                 false,
                 false,

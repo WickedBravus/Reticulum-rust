@@ -76,3 +76,26 @@ None of the container hangs during development were runtime crashes in `Reticulu
 1. Writing Cargo's ~400+ MB `target/debug` inside AI Studio's FUSE-synced `/app/applet` directory choked the workspace file-sync daemon -> resolved permanently by setting `CARGO_TARGET_DIR=/tmp/rns-target`.
 2. Running parallel `cargo test` in unoptimized debug mode before adding `WorkerBudgetGuard` caused multiple tests to grind `25.0` stamps (~33M SHA-256 iterations each) concurrently in debug mode -> resolved via `WorkerBudgetGuard` + `TestStampGuard`.
 3. Building `--release` at `-O3 -j 4` across `libsqlite3-sys` + `pyo3` + 15k-line `transport.rs` exceeded the container's 4 GiB RAM / 0 swap ceiling -> resolved permanently via `-j 2`, `CARGO_PROFILE_RELEASE_OPT_LEVEL=2`, `CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16`.
+
+---
+
+## 3. Previously Documented Upstream Gaps — Now Closed (Follow-Up Pass)
+
+All four pre-existing upstream gaps previously noted in Section 2 have now been cleanly resolved, verified with anti-regression tests against stock Python `RNS 1.6.2`, and verified under `cargo clippy --no-default-features --all-targets -- -D warnings` (0 warnings):
+
+1. **`Link::channel` Wired (`src/link.rs`, `src/channel.rs`)**:
+   - Replaced placeholder `pub channel: Option<()>` with `pub channel: Option<Channel<LinkChannelOutlet>>`.
+   - Implemented `LinkChannelOutlet` (with lock-free `AtomicU64` RTT and `AtomicUsize` MDU caches to eliminate actor self-deadlock during `LinkMsg::GetChannel` -> `Channel::new` initialization), `LinkHandle::get_channel()`, `LinkHandle::send_channel_packet()`, inbound `Packet::CHANNEL` (`0x0E`) decrypt + `prove_packet` + `channel.receive()`, and `channel.shutdown()` in `Link::teardown()`.
+2. **Linux Abstract `AF_UNIX` Shared Instance & Python `multiprocessing.connection` RPC (`src/interfaces/local_interface.rs`, `src/py_rpc.rs`, `src/reticulum.rs`)**:
+   - On Linux, `LocalServerInterface` and `LocalClientInterface` now bind/connect Linux abstract `AF_UNIX` sockets (`\0rns/<name>` and `\0rns/<name>/rpc`) matching Python RNS `1.6.2` bit-for-bit.
+   - Added zero-extra-dependency `src/py_rpc.rs` implementing CPython `multiprocessing.connection` mutual `#CHALLENGE#` auth (HMAC-MD5 + `{SHA256}` HMAC-SHA256) and MessagePack RPC dispatch (`interface_stats`, `path_table`, `rate_table`, `link_count`, `next_hop`, `next_hop_if_name`, `first_hop_timeout`, `drop_path`, `drop_all_via`, `drop_announce_queues`, `is_blackholed`, `blackholed_identities`, `blackhole_identity`, `unblackhole_identity`, `known_destinations`), auto-detected alongside native Rust MsgPack RPC.
+   - Verified live against Python `multiprocessing.connection.Client` + `RNS.vendor.umsgpack` over both Linux abstract `AF_UNIX` and loopback TCP.
+3. **`UDPInterface` `device = ...` Broadcast Auto-Detection (`src/interfaces/udp_interface.rs`)**:
+   - Replaced placeholder `"0.0.0.0"` / `"255.255.255.255"` stubs in `get_address_for_if()` and `get_broadcast_for_if()` with real `if_addrs::get_if_addrs()` IPv4 interface lookup and subnet broadcast calculation.
+4. **RNS `1.6.2` `Resource` `app_flag` (`0x40`) & `Transport::is_blackholed()` (`src/resource.rs`, `src/transport.rs`)**:
+   - Added `Resource.app_flag`, `ResourceAdvertisement.a` (bit 6 / `0x40` of `f`), `app_flag_set()`, `new_internal_with_app_flag()`, and zero-allocation `Transport::is_blackholed(&[u8]) -> bool` required by `LXMF 1.3.2`.
+   - Verified `ResourceAdvertisement::pack()` -> Python `RNS.ResourceAdvertisement.unpack()` bit-for-bit parity.
+5. **Zero Clippy Warnings & Trimmed Dependencies (`Cargo.toml`, `src/*.rs`)**:
+   - Gated `tokio` under the optional `serial` feature and `windows-sys` under `[target.'cfg(windows)'.dependencies]`, eliminating unused-dependency warnings and shrinking non-BLE Linux/iOS builds.
+   - Fixed all 27 default-deny clippy errors (`inherent_to_string_shadow_display` across 8 interfaces, `not_unsafe_ptr_arg_deref` in `src/cffi.rs`) and all remaining warnings (`cargo clippy --no-default-features --all-targets -- -D warnings` = **0 warnings**).
+   - Verified **325/325** lib unit tests + **6/6** `rns_162_parity` + **5/5** `rns_162_gaps` (**336/336 total**) passing in `--release`.

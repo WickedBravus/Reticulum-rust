@@ -213,12 +213,12 @@ impl I2PInterfacePeer {
             );
             let mut ifac_key = [0u8; 64];
             hk.expand(&[], &mut ifac_key)
-                .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("HKDF error: {}", e)))?;
+                .map_err(|e| io::Error::other(format!("HKDF error: {}", e)))?;
 
             let ifac_identity = Identity::from_bytes(&ifac_key)
-                .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("Identity error: {}", e)))?;
+                .map_err(|e| io::Error::other(format!("Identity error: {}", e)))?;
             
-            let ifac_signature = ifac_identity.sign(&Sha256::digest(&ifac_key).to_vec());
+            let ifac_signature = ifac_identity.sign(&Sha256::digest(ifac_key));
             
             self.ifac_identity = Some(ifac_identity);
             self.ifac_signature = Some(ifac_signature);

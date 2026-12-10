@@ -120,6 +120,7 @@ pub struct Resource {
     pub next_segment: Option<Arc<Mutex<Resource>>>,
     pub metadata: Vec<u8>,
     pub has_metadata: bool,
+    pub app_flag: bool,
     pub metadata_size: usize,
     pub storagepath: Option<PathBuf>,
     pub meta_storagepath: Option<PathBuf>,
@@ -166,7 +167,7 @@ impl Resource {
     pub const MAPHASH_LEN: usize = 4;
     pub const SDU: usize = crate::packet::MDU;
     pub const RANDOM_HASH_SIZE: usize = 4;
-    pub const MAX_EFFICIENT_SIZE: usize = 1 * 1024 * 1024 - 1;
+    pub const MAX_EFFICIENT_SIZE: usize = 1024 * 1024 - 1;
     pub const RESPONSE_MAX_GRACE_TIME: f64 = 10.0;
     pub const METADATA_MAX_SIZE: usize = 16 * 1024 * 1024 - 1;
     pub const AUTO_COMPRESS_MAX_SIZE: usize = 64 * 1024 * 1024;
@@ -244,7 +245,7 @@ impl Resource {
         // the receiver to request a hashmap update at a non-boundary index.
         // The Python sender treats that as a sequencing error and cancels.
         resource.total_parts = adv.n as usize;
-        crate::log(&format!("[RESOURCE] accept size={} parts={} hash={}",
+        crate::log(format!("[RESOURCE] accept size={} parts={} hash={}",
             resource.size, resource.total_parts,
             crate::hexrep(&resource.hash, false)), crate::LOG_DEBUG, false, false);
         resource.received_count = 0;
@@ -265,6 +266,7 @@ impl Resource {
         resource.total_segments = adv.l as usize;
         resource.split = adv.l > 1;
         resource.has_metadata = adv.x;
+        resource.app_flag = adv.a;
         resource.hashmap = vec![0u8; resource.total_parts * Resource::MAPHASH_LEN];
         resource.hashmap_height = 0;
         resource.waiting_for_hmu = false;
@@ -328,6 +330,48 @@ impl Resource {
         Resource::start_watchdog(resource.clone());
 
         Some(resource)
+    }
+
+    /// Create a Resource with explicit RNS 1.6+ `app_flag` (bit 6 in advertisement flags).
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_internal_with_app_flag(
+        data: Option<ResourceData>,
+        link: crate::link::LinkHandle,
+        metadata: Option<Vec<u8>>,
+        advertise: bool,
+        auto_compress: AutoCompressOption,
+        callback: Option<Arc<dyn Fn(Arc<Mutex<Resource>>) + Send + Sync>>,
+        progress_callback: Option<Arc<dyn Fn(Arc<Mutex<Resource>>) + Send + Sync>>,
+        timeout: Option<f64>,
+        segment_index: usize,
+        original_hash: Option<Vec<u8>>,
+        request_id: Option<Vec<u8>>,
+        is_response: bool,
+        app_flag: bool,
+        sent_metadata_size: usize,
+        link_ctx: Option<&ResourceLinkContext>,
+    ) -> Result<Resource, String> {
+        let mut res = Self::new_internal(
+            data,
+            link,
+            metadata,
+            false,
+            auto_compress,
+            callback,
+            progress_callback,
+            timeout,
+            segment_index,
+            original_hash,
+            request_id,
+            is_response,
+            sent_metadata_size,
+            link_ctx,
+        )?;
+        res.app_flag = app_flag;
+        if advertise && res.initiator {
+            res.advertise();
+        }
+        Ok(res)
     }
 
     pub fn new_internal(
@@ -422,6 +466,7 @@ impl Resource {
             next_segment: None,
             metadata: Vec::new(),
             has_metadata: false,
+            app_flag: false,
             metadata_size: sent_metadata_size,
             storagepath: None,
             meta_storagepath: None,
@@ -737,8 +782,7 @@ impl Resource {
         // receiver.  Without this, hashmap_height stays at 0 and every HMU
         // request is silently rejected, stalling transfers that need more
         // than HASHMAP_MAX_LEN (~74) parts.
-        self.hashmap_height = (self.total_parts + ResourceAdvertisement::HASHMAP_MAX_LEN - 1)
-            / ResourceAdvertisement::HASHMAP_MAX_LEN;
+        self.hashmap_height = self.total_parts.div_ceil(ResourceAdvertisement::HASHMAP_MAX_LEN);
 
         if advertise {
             self.advertise();
@@ -1026,7 +1070,7 @@ impl Resource {
                 Err(e) => {
                     // RNS/Resource.py:553-556
                     crate::log(
-                        &format!("Could not advertise resource {}: {}", &*r, e),
+                        format!("Could not advertise resource {}: {}", *r, e),
                         crate::LOG_ERROR, false, false,
                     );
                     r.cancel();
@@ -1058,7 +1102,7 @@ impl Resource {
             return true;
         }
         crate::log(
-            &format!("Invalid link state (0x{:02x}) for {}, aborting transfer", status, self),
+            format!("Invalid link state (0x{:02x}) for {}, aborting transfer", status, self),
             crate::LOG_NOTICE, false, false,
         );
         self.cancel();
@@ -1178,7 +1222,7 @@ impl Resource {
                         // or above: RNS logs these at DEBUG, and a stalled
                         // photo on the phones (2026-09-30) left no trace of
                         // which one it was.
-                        crate::log(&format!("[RESOURCE] {}: cancelled, its link is {}",
+                        crate::log(format!("[RESOURCE] {}: cancelled, its link is {}",
                             r.short_hash(), if link_status == crate::link::STATE_CLOSED { "closed" } else { "stale" }),
                             crate::LOG_NOTICE, false, false);
                         r.cancel();
@@ -1283,7 +1327,7 @@ impl Resource {
 
                                 if st < 0.0 {
                                     if r.retries_left > 0 {
-                                        crate::log(&format!(
+                                        crate::log(format!(
                                             "[RESOURCE] {}: timed out waiting for {} part(s){} at {}/{}; asking again ({} retries left, window {})",
                                             r.short_hash(), r.outstanding_parts,
                                             if r.waiting_for_hmu { " and a hashmap update" } else { "" },
@@ -1320,7 +1364,7 @@ impl Resource {
                                         ));
                                         (0.001, packet)
                                     } else {
-                                        crate::log(&format!(
+                                        crate::log(format!(
                                             "[RESOURCE] {}: gave up after {} retries, {} part(s) still missing at {}/{}",
                                             r.short_hash(), r.max_retries, r.outstanding_parts, r.received_count, r.total_parts),
                                             crate::LOG_WARNING, false, false);
@@ -1335,7 +1379,7 @@ impl Resource {
                                 let max_wait = r.rtt.unwrap_or(0.0) * r.timeout_factor * r.max_retries as f64 + r.sender_grace_time + max_extra_wait;
                                 let st = r.last_activity + max_wait - now();
                                 if st < 0.0 {
-                                    crate::log(&format!(
+                                    crate::log(format!(
                                         "[RESOURCE] {}: no request from the receiver for {:.1}s at {}/{} sent; cancelled",
                                         r.short_hash(), max_wait, r.sent_parts, r.packets.len()),
                                         crate::LOG_WARNING, false, false);
@@ -1351,14 +1395,14 @@ impl Resource {
                             let st = r.last_part_sent + (r.rtt.unwrap_or(0.0) * r.timeout_factor + r.sender_grace_time) - now();
                             if st < 0.0 {
                                 if r.retries_left == 0 {
-                                    crate::log(&format!(
+                                    crate::log(format!(
                                         "[RESOURCE] {}: no proof after all {} parts were sent; cancelled",
                                         r.short_hash(), r.packets.len()),
                                         crate::LOG_WARNING, false, false);
                                     r.cancel();
                                     (0.001, None)
                                 } else {
-                                    crate::log(&format!(
+                                    crate::log(format!(
                                         "[RESOURCE] {}: no proof yet, asking for it again ({} retries left)",
                                         r.short_hash(), r.retries_left - 1),
                                         crate::LOG_NOTICE, false, false);
@@ -1401,7 +1445,7 @@ impl Resource {
                             }
                         }
                         Err(e) => {
-                            crate::log(&format!("Watchdog packet send failed: {}", e), crate::LOG_ERROR, false, false);
+                            crate::log(format!("Watchdog packet send failed: {}", e), crate::LOG_ERROR, false, false);
                             if let Ok(mut r) = resource_arc.lock() {
                                 r.cancel();
                             }
@@ -1465,11 +1509,11 @@ impl Resource {
                 // msgpack bin format (sent by Python) into Vec<u8>.
                 // Plain Vec<u8> expects msgpack array-of-ints which fails.
                 if let Ok(update) = from_slice::<(usize, serde_bytes::ByteBuf)>(&plaintext[identity::HASHLENGTH / 8..]) {
-                    crate::log(&format!("[RESOURCE-HMU] parsed segment={} hashmap_len={}", update.0, update.1.len()),
+                    crate::log(format!("[RESOURCE-HMU] parsed segment={} hashmap_len={}", update.0, update.1.len()),
                         crate::LOG_EXTREME, false, false);
                     return self.hashmap_update(update.0, &update.1);
                 } else {
-                    crate::log(&format!("[RESOURCE-HMU] from_slice FAILED, plaintext_len={}", plaintext.len()),
+                    crate::log(format!("[RESOURCE-HMU] from_slice FAILED, plaintext_len={}", plaintext.len()),
                         crate::LOG_EXTREME, false, false);
                 }
             }
@@ -1559,11 +1603,10 @@ impl Resource {
         let mut hashmap_exhausted = Resource::HASHMAP_IS_NOT_EXHAUSTED;
         let mut requested_hashes = Vec::new();
 
-        let mut pn = (self.consecutive_completed_height + 1).max(0) as usize;
-        let _search_start = pn;
+        let search_start = (self.consecutive_completed_height + 1).max(0) as usize;
         let search_size = self.window;
 
-        for _ in 0..search_size {
+        for pn in (search_start..).take(search_size) {
             if pn >= self.parts.len() {
                 break;
             }
@@ -1581,7 +1624,6 @@ impl Resource {
                     hashmap_exhausted = Resource::HASHMAP_IS_EXHAUSTED;
                 }
             }
-            pn += 1;
             if self.outstanding_parts >= self.window || hashmap_exhausted == Resource::HASHMAP_IS_EXHAUSTED {
                 break;
             }
@@ -1620,7 +1662,7 @@ impl Resource {
                     self.record_request_sent(packet.raw.len());
                 }
                 Err(e) => {
-                    crate::log(&format!("Resource REQ send failed: {}", e), crate::LOG_ERROR, false, false);
+                    crate::log(format!("Resource REQ send failed: {}", e), crate::LOG_ERROR, false, false);
                     self.cancel();
                 }
             }
@@ -1681,7 +1723,7 @@ impl Resource {
                 }
             }
 
-            crate::log(&format!(
+            crate::log(format!(
                 "[RESOURCE] REQ hash={} hmu={} req={} match={} fresh={} resend={} sent={}/{}",
                 crate::hexrep(&self.hash[..4.min(self.hash.len())], false),
                 wants_more_hashmap,
@@ -1701,9 +1743,7 @@ impl Resource {
                     .rposition(|packet| packet.map_hash.as_ref() == Some(&last_map_hash));
 
                 let Some(last_index) = last_index else {
-                    crate::log(&format!(
-                        "[RESOURCE] HMU FAIL: last_map_hash not found in packets"
-                    ), crate::LOG_ERROR, false, false);
+                    crate::log("[RESOURCE] HMU FAIL: last_map_hash not found in packets", crate::LOG_ERROR, false, false);
                     self.cancel();
                     return;
                 };
@@ -1717,13 +1757,13 @@ impl Resource {
                     (last_index / ResourceAdvertisement::HASHMAP_MAX_LEN) + 1
                 };
 
-                crate::log(&format!(
+                crate::log(format!(
                     "[RESOURCE] HMU check: part_idx={} segment={} hashmap_height={} parts={}",
                     part_index, segment, self.hashmap_height, self.parts.len()
                 ), crate::LOG_NOTICE, false, false);
 
                 if segment >= self.hashmap_height {
-                    crate::log(&format!(
+                    crate::log(format!(
                         "[RESOURCE] HMU FAIL: segment {} >= hashmap_height {}",
                         segment, self.hashmap_height
                     ), crate::LOG_ERROR, false, false);
@@ -1762,14 +1802,14 @@ impl Resource {
                 match hmu_packet.send() {
                     Ok(_) => {
                         self.last_activity = now();
-                        crate::log(&format!(
+                        crate::log(format!(
                             "[RESOURCE] sent HMU segment={} hashes={}",
                             segment,
                             hashmap_end.saturating_sub(hashmap_start)
                         ), crate::LOG_NOTICE, false, false);
                     }
                     Err(e) => {
-                        crate::log(&format!("[RESOURCE] HMU send FAILED: {}", e), crate::LOG_ERROR, false, false);
+                        crate::log(format!("[RESOURCE] HMU send FAILED: {}", e), crate::LOG_ERROR, false, false);
                         self.cancel();
                     }
                 }
@@ -1778,7 +1818,7 @@ impl Resource {
             if self.sent_parts == self.packets.len() {
                 self.status = ResourceStatus::AwaitingProof;
                 self.retries_left = 3;
-                crate::log(&format!(
+                crate::log(format!(
                     "[RESOURCE] all parts sent, AwaitingProof sent={}",
                     self.sent_parts
                 ), crate::LOG_NOTICE, false, false);
@@ -1845,8 +1885,8 @@ impl Resource {
                 let part_hash = self.get_map_hash(&part_data);
 
                 let mut _matched = false;
-                let mut i = (self.consecutive_completed_height + 1).max(0) as usize;
-                for map_hash in self.hashmap_chunks(i, self.window) {
+                let start_i = (self.consecutive_completed_height + 1).max(0) as usize;
+                for (i, map_hash) in (start_i..).zip(self.hashmap_chunks(start_i, self.window)) {
                     if map_hash == part_hash {
                         _matched = true;
                         if self.parts[i].is_none() {
@@ -1870,7 +1910,6 @@ impl Resource {
                             }
                         }
                     }
-                    i += 1;
                 }
 
                 self.receiving_part = false;
@@ -1889,7 +1928,7 @@ impl Resource {
                             }
                         }));
                         if let Err(e) = result {
-                            crate::log(&format!("Resource assembly thread panicked: {:?}", e), crate::LOG_ERROR, false, false);
+                            crate::log(format!("Resource assembly thread panicked: {:?}", e), crate::LOG_ERROR, false, false);
                         }
                     });
                 } else if self.outstanding_parts == 0 {
@@ -1951,22 +1990,20 @@ impl Resource {
     }
 
     pub fn assemble(&mut self) {
-        crate::log(&format!("Resource assembly starting, {} parts, encrypted={} compressed={}",
+        crate::log(format!("Resource assembly starting, {} parts, encrypted={} compressed={}",
             self.total_parts, self.encrypted, self.compressed), crate::LOG_DEBUG, false, false);
         if self.status != ResourceStatus::Failed {
             self.status = ResourceStatus::Assembling;
             let mut stream = Vec::new();
-            for part in &self.parts {
-                if let Some(p) = part {
-                    stream.extend_from_slice(p);
-                }
+            for p in self.parts.iter().flatten() {
+                stream.extend_from_slice(p);
             }
 
             let mut data = if self.encrypted {
                 match self.link.decrypt(&stream) {
                     Ok(d) => d,
                     Err(e) => {
-                        crate::log(&format!("[RESOURCE] assembly: link decrypt of {} bytes FAILED: {:?}", stream.len(), e), crate::LOG_ERROR, false, false);
+                        crate::log(format!("[RESOURCE] assembly: link decrypt of {} bytes FAILED: {:?}", stream.len(), e), crate::LOG_ERROR, false, false);
                         stream
                     }
                 }
@@ -1998,7 +2035,7 @@ impl Resource {
             if calculated_hash != self.hash {
                 // RNS/Resource.py logs this at LOG_DEBUG only; here it is the
                 // one way an otherwise-complete transfer produces nothing.
-                crate::log(&format!("[RESOURCE] assembled data does not match advertised hash {} ({} bytes) — resource corrupt",
+                crate::log(format!("[RESOURCE] assembled data does not match advertised hash {} ({} bytes) — resource corrupt",
                     crate::hexrep(&self.hash, false), data.len()), crate::LOG_ERROR, false, false);
             }
             if calculated_hash == self.hash {
@@ -2043,7 +2080,7 @@ impl Resource {
                                     self.data = Some(combined);
                                 }
                                 Err(e) => {
-                                    crate::log(&format!("Resource failed to read combined storagepath: {}", e), crate::LOG_ERROR, false, false);
+                                    crate::log(format!("Resource failed to read combined storagepath: {}", e), crate::LOG_ERROR, false, false);
                                     self.data = None;
                                 }
                             }
@@ -2058,7 +2095,7 @@ impl Resource {
                 self.status = ResourceStatus::Corrupt;
             }
 
-            crate::log(&format!("Resource assembly concluded status={:?} data_len={}",
+            crate::log(format!("Resource assembly concluded status={:?} data_len={}",
                 self.status, self.data.as_ref().map(|d| d.len()).unwrap_or(0)),
                 if self.status == ResourceStatus::Complete { crate::LOG_DEBUG } else { crate::LOG_NOTICE }, false, false);
             self.conclude_on_link();
@@ -2112,11 +2149,11 @@ impl Resource {
                 0,
             );
             if packet.send().is_ok() {
-                crate::log(&format!("[RESOURCE] {}: complete, {} parts, proof sent", self.short_hash(), self.total_parts),
+                crate::log(format!("[RESOURCE] {}: complete, {} parts, proof sent", self.short_hash(), self.total_parts),
                     crate::LOG_NOTICE, false, false);
                 Transport::cache(&packet, true, Some("resource".to_string()));
             } else {
-                crate::log(&format!("[RESOURCE] {}: complete, but the proof could not be sent; cancelled", self.short_hash()),
+                crate::log(format!("[RESOURCE] {}: complete, but the proof could not be sent; cancelled", self.short_hash()),
                     crate::LOG_WARNING, false, false);
                 self.cancel();
             }
@@ -2124,18 +2161,18 @@ impl Resource {
     }
 
     pub fn validate_proof(&mut self, proof_data: &[u8]) {
-        crate::log(&format!("[RESOURCE] validate_proof status={:?} seg={}/{} proof_len={} expected_len={}", self.status, self.segment_index, self.total_segments, proof_data.len(), identity::HASHLENGTH / 8 * 2), crate::LOG_NOTICE, false, false);
+        crate::log(format!("[RESOURCE] validate_proof status={:?} seg={}/{} proof_len={} expected_len={}", self.status, self.segment_index, self.total_segments, proof_data.len(), identity::HASHLENGTH / 8 * 2), crate::LOG_NOTICE, false, false);
         if self.status != ResourceStatus::Failed {
             if proof_data.len() == identity::HASHLENGTH / 8 * 2 {
                 if &proof_data[identity::HASHLENGTH / 8..] == self.expected_proof.as_slice() {
                     crate::log("[RESOURCE] proof MATCHED, setting Complete", crate::LOG_NOTICE, false, false);
                     self.status = ResourceStatus::Complete;
                     self.conclude_on_link();
-                    crate::log(&format!("[RESOURCE] resource_concluded done, seg={}/{}", self.segment_index, self.total_segments), crate::LOG_NOTICE, false, false);
+                    crate::log(format!("[RESOURCE] resource_concluded done, seg={}/{}", self.segment_index, self.total_segments), crate::LOG_NOTICE, false, false);
 
                     if self.segment_index == self.total_segments {
                         let has_cb = self.callback.is_some();
-                        crate::log(&format!("[RESOURCE] final segment, has_callback={}", has_cb), crate::LOG_NOTICE, false, false);
+                        crate::log(format!("[RESOURCE] final segment, has_callback={}", has_cb), crate::LOG_NOTICE, false, false);
                         if let Some(cb) = &self.callback {
                             cb(Arc::new(Mutex::new(self.clone())));
                             crate::log("[RESOURCE] resource callback returned", crate::LOG_NOTICE, false, false);
@@ -2159,7 +2196,7 @@ impl Resource {
                             Some(next) => Resource::advertise_shared(next),
                             None => {
                                 crate::log(
-                                    &format!(
+                                    format!(
                                         "[RESOURCE] {}: segment {}/{} could not be prepared; the transfer failed",
                                         self.short_hash(), self.segment_index + 1, self.total_segments,
                                     ),
@@ -2174,7 +2211,7 @@ impl Resource {
                     }
                 } else {
                     crate::log(
-                        &format!(
+                        format!(
                             "[RESOURCE] proof MISMATCH hash={} expected={} got={}",
                             crate::hexrep(&self.hash, false),
                             crate::hexrep(&self.expected_proof, false),
@@ -2183,7 +2220,7 @@ impl Resource {
                     );
                 }
             } else {
-                crate::log(&format!("[RESOURCE] unexpected proof length={} for hash={}", proof_data.len(), crate::hexrep(&self.hash, false)), crate::LOG_WARNING, false, false);
+                crate::log(format!("[RESOURCE] unexpected proof length={} for hash={}", proof_data.len(), crate::hexrep(&self.hash, false)), crate::LOG_WARNING, false, false);
             }
         } else {
             crate::log("[RESOURCE] skipping validate_proof: status is Failed", crate::LOG_WARNING, false, false);
@@ -2255,8 +2292,8 @@ impl Resource {
     }
 
     pub fn rejected(&mut self) {
-        if (self.status as u8) < (ResourceStatus::Complete as u8) {
-            if self.initiator {
+        if (self.status as u8) < (ResourceStatus::Complete as u8)
+            && self.initiator {
                 self.status = ResourceStatus::Rejected;
                 self.link.cancel_outgoing_resource(Arc::new(Mutex::new(self.clone())));
                 if let Some(cb) = &self.callback {
@@ -2264,7 +2301,6 @@ impl Resource {
                     cb(Arc::new(Mutex::new(self.clone())));
                 }
             }
-        }
     }
 
     /// RNS/Link.py `resource_concluded(resource)`: tell the link this transfer
@@ -2391,7 +2427,7 @@ impl Resource {
             (None, Some(bytes)) => ResourceData::Shared(bytes),
             (None, None) => {
                 crate::log(
-                    &format!(
+                    format!(
                         "[RESOURCE] {}: no data for segment {}/{}",
                         self.short_hash(), self.segment_index + 1, self.total_segments,
                     ),
@@ -2419,7 +2455,7 @@ impl Resource {
         match next {
             Ok(next) => self.next_segment = Some(Arc::new(Mutex::new(next))),
             Err(e) => crate::log(
-                &format!(
+                format!(
                     "[RESOURCE] {}: segment {}/{} could not be made: {}",
                     self.short_hash(), self.segment_index + 1, self.total_segments, e,
                 ),
@@ -2441,6 +2477,17 @@ impl Resource {
 
     fn flags_from_adv(&mut self, adv: &ResourceAdvertisement) {
         self.has_metadata = adv.x;
+        self.app_flag = adv.a;
+    }
+
+    /// Returns true if the RNS 1.6+ application flag (bit 6, 0x40) is set on this resource.
+    pub fn app_flag_set(&self) -> bool {
+        self.app_flag
+    }
+
+    /// Set the RNS 1.6+ application flag (bit 6, 0x40) before advertising this resource.
+    pub fn set_app_flag(&mut self, enabled: bool) {
+        self.app_flag = enabled;
     }
 }
 
@@ -2532,6 +2579,7 @@ impl Clone for Resource {
             next_segment: self.next_segment.clone(),
             metadata: self.metadata.clone(),
             has_metadata: self.has_metadata,
+            app_flag: self.app_flag,
             metadata_size: self.metadata_size,
             storagepath: self.storagepath.clone(),
             meta_storagepath: self.meta_storagepath.clone(),
@@ -2569,6 +2617,7 @@ pub struct ResourceAdvertisement {
     pub u: bool,
     pub p: bool,
     pub x: bool,
+    pub a: bool,
     /// RNS/Link.py:1070 — the link sets itself on the advertisement before
     /// handing it to the application's resource-accept callback.
     pub link: Option<crate::link::LinkHandle>,
@@ -2598,6 +2647,7 @@ impl ResourceAdvertisement {
             u: false,
             p: false,
             x: resource.has_metadata,
+            a: resource.app_flag,
             link: None,
         };
 
@@ -2609,8 +2659,13 @@ impl ResourceAdvertisement {
             }
         }
 
-        adv.f = 0x00 | ((adv.x as u8) << 5) | ((adv.p as u8) << 4) | ((adv.u as u8) << 3) | ((adv.s as u8) << 2) | ((adv.c as u8) << 1) | (adv.e as u8);
+        adv.f = ((adv.a as u8) << 6) | ((adv.x as u8) << 5) | ((adv.p as u8) << 4) | ((adv.u as u8) << 3) | ((adv.s as u8) << 2) | ((adv.c as u8) << 1) | (adv.e as u8);
         adv
+    }
+
+    /// Returns true if the RNS 1.6+ application flag (bit 6, 0x40) is set.
+    pub fn app_flag_set(&self) -> bool {
+        ((self.f >> 6) & 0x01) == 0x01
     }
 
     pub fn is_request(advertisement_packet: &Packet) -> bool {
@@ -2677,6 +2732,14 @@ impl ResourceAdvertisement {
             hashmap.extend_from_slice(&self.m[start..end]);
         }
 
+        let flags = self.f
+            | ((self.a as u8) << 6)
+            | ((self.x as u8) << 5)
+            | ((self.p as u8) << 4)
+            | ((self.u as u8) << 3)
+            | ((self.s as u8) << 2)
+            | ((self.c as u8) << 1)
+            | (self.e as u8);
         let wire = ResourceAdvertisementData {
             t: self.t,
             d: self.d,
@@ -2687,7 +2750,7 @@ impl ResourceAdvertisement {
             i: self.i,
             l: self.l,
             q: self.q.clone(),
-            f: self.f,
+            f: flags,
             m: hashmap,
             e: false,
             c: false,
@@ -2695,13 +2758,14 @@ impl ResourceAdvertisement {
             u: false,
             p: false,
             x: false,
+            a: false,
         };
         to_vec_named(&wire).map_err(|e| e.to_string())
     }
 
     pub fn unpack(data: &[u8]) -> Result<ResourceAdvertisement, String> {
         let mut adv = from_slice::<ResourceAdvertisementData>(data).map_err(|e| {
-            crate::log(&format!("[RESOURCE-ADV-UNPACK] failed: {} first_bytes={}",
+            crate::log(format!("[RESOURCE-ADV-UNPACK] failed: {} first_bytes={}",
                 e,
                 if data.len() >= 8 { crate::hexrep(&data[..8], false) } else { crate::hexrep(data, false) }
             ), crate::LOG_NOTICE, false, false);
@@ -2732,6 +2796,7 @@ impl ResourceAdvertisement {
             u: adv.u,
             p: adv.p,
             x: adv.x,
+            a: adv.a,
             link: None,
         })
     }
@@ -2767,6 +2832,8 @@ pub struct ResourceAdvertisementData {
     pub p: bool,
     #[serde(skip)]
     pub x: bool,
+    #[serde(skip)]
+    pub a: bool,
 }
 
 fn serialize_optional_bytes<S>(value: &Option<Vec<u8>>, serializer: S) -> Result<S::Ok, S::Error>
@@ -2795,6 +2862,7 @@ impl ResourceAdvertisementData {
         self.u = ((self.f >> 3) & 0x01) == 0x01;
         self.p = ((self.f >> 4) & 0x01) == 0x01;
         self.x = ((self.f >> 5) & 0x01) == 0x01;
+        self.a = ((self.f >> 6) & 0x01) == 0x01;
     }
 }
 
@@ -3230,6 +3298,7 @@ mod tests {
             u: false,
             p: false,
             x: false,
+            a: false,
         };
         to_vec_named(&wire).unwrap()
     }

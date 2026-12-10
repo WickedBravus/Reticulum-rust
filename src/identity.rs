@@ -606,12 +606,12 @@ impl Identity {
             .map_err(|_| "HKDF expansion failed".to_string())?;
         
         // Log encryption attempt (ratchet selection, ephemeral key, salt hash)
-        let ratchet_info = if ratchet.is_some() {
-            format!("ratchet[{}]", hexrep(&ratchet.unwrap()[..16], false))
+        let ratchet_info = if let Some(r) = ratchet {
+            format!("ratchet[{}]", hexrep(&r[..16], false))
         } else {
             "main_key".to_string()
         };
-        crate::log(&format!("[ENCRYPT] {} salt={} ephemeral_pub={}", 
+        crate::log(format!("[ENCRYPT] {} salt={} ephemeral_pub={}", 
             ratchet_info,
             hexrep(salt, false),
             hexrep(ephemeral_pub.as_bytes(), false)
@@ -623,7 +623,7 @@ impl Identity {
                 // The actual HMAC is the last 32 bytes of ciphertext
                 if ciphertext.len() >= 32 {
                     let hmac = &ciphertext[ciphertext.len() - 32..];
-                    crate::log(&format!("[ENCRYPT] hmac_first_16={}", hexrep(&hmac[..16], false)), crate::LOG_DEBUG, false, false);
+                    crate::log(format!("[ENCRYPT] hmac_first_16={}", hexrep(&hmac[..16], false)), crate::LOG_DEBUG, false, false);
                 }
         
         
@@ -647,7 +647,7 @@ impl Identity {
             return Err("Ciphertext too short".to_string());
         }
 
-        crate::log(&format!("[DECRYPT] ciphertext_len={} identity_hash={} has_prv_key={} dest_ratchets={} identity_ratchets={}",
+        crate::log(format!("[DECRYPT] ciphertext_len={} identity_hash={} has_prv_key={} dest_ratchets={} identity_ratchets={}",
             ciphertext.len(),
             self.hash.as_ref().map(|h| crate::hexrep(h, false)).unwrap_or("NONE".to_string()),
             self.encryption_prv_key.is_some(),
@@ -668,11 +668,11 @@ impl Identity {
                     let ratchet_prv = X25519PrivateKey::from(*<&[u8; 32]>::try_from(ratchet_prv_bytes.as_slice()).unwrap());
                     match self.decrypt_with_key(&ratchet_prv, &ephemeral_pub, token_data) {
                         Ok(plaintext) => {
-                            crate::log(&format!("[DECRYPT] SUCCESS with dest_ratchet[{}]", idx), crate::LOG_NOTICE, false, false);
+                            crate::log(format!("[DECRYPT] SUCCESS with dest_ratchet[{}]", idx), crate::LOG_NOTICE, false, false);
                             return Ok(plaintext);
                         }
                         Err(e) => {
-                            crate::log(&format!("[DECRYPT] dest_ratchet[{}] failed: {}", idx, e), crate::LOG_NOTICE, false, false);
+                            crate::log(format!("[DECRYPT] dest_ratchet[{}] failed: {}", idx, e), crate::LOG_NOTICE, false, false);
                         }
                     }
                 }
@@ -684,25 +684,25 @@ impl Identity {
             let ratchet_prv = X25519PrivateKey::from(*<&[u8; 32]>::try_from(ratchet_prv_bytes.as_slice()).unwrap());
             match self.decrypt_with_key(&ratchet_prv, &ephemeral_pub, token_data) {
                 Ok(plaintext) => {
-                    crate::log(&format!("[DECRYPT] SUCCESS with identity_ratchet[{}]", hexrep(ratchet_id, false)), crate::LOG_NOTICE, false, false);
+                    crate::log(format!("[DECRYPT] SUCCESS with identity_ratchet[{}]", hexrep(ratchet_id, false)), crate::LOG_NOTICE, false, false);
                     return Ok(plaintext);
                 }
                 Err(e) => {
-                    crate::log(&format!("[DECRYPT] identity_ratchet[{}] failed: {}", hexrep(ratchet_id, false), e), crate::LOG_NOTICE, false, false);
+                    crate::log(format!("[DECRYPT] identity_ratchet[{}] failed: {}", hexrep(ratchet_id, false), e), crate::LOG_NOTICE, false, false);
                 }
             }
         }
 
         // Fall back to main encryption key
         let enc_prv = self.encryption_prv_key.as_ref().ok_or("Identity has no private key")?;
-        crate::log(&format!("[DECRYPT] trying main key, token_data_len={}", token_data.len()), crate::LOG_NOTICE, false, false);
+        crate::log(format!("[DECRYPT] trying main key, token_data_len={}", token_data.len()), crate::LOG_NOTICE, false, false);
         match self.decrypt_with_key(enc_prv, &ephemeral_pub, token_data) {
             Ok(plaintext) => {
                 crate::log("[DECRYPT] SUCCESS with main key", crate::LOG_NOTICE, false, false);
                 Ok(plaintext)
             }
             Err(e) => {
-                crate::log(&format!("[DECRYPT] main key failed: {}", e), crate::LOG_NOTICE, false, false);
+                crate::log(format!("[DECRYPT] main key failed: {}", e), crate::LOG_NOTICE, false, false);
                 Err(e)
             }
         }
@@ -829,7 +829,7 @@ impl Identity {
 
         let ratchet_id = Identity::ratchet_id_from_pub(ratchet_pub);
         log(
-            &format!("Remembering ratchet {} for {}", crate::hexrep(&ratchet_id, true), crate::hexrep(destination_hash, true)),
+            format!("Remembering ratchet {} for {}", crate::hexrep(&ratchet_id, true), crate::hexrep(destination_hash, true)),
             crate::LOG_EXTREME,
             false,
             false,
@@ -992,6 +992,11 @@ impl Identity {
 
     /// Write a consistent copy of the known destinations database to
     /// `target` (for the iOS notification extension's own storage).
+    /// Number of currently cached known destinations.
+    pub fn known_destinations_count() -> usize {
+        KNOWN_DESTINATIONS.lock().map(|g| g.map.len()).unwrap_or(0)
+    }
+
     pub fn snapshot_known_destinations(target: &Path) -> Result<(), String> {
         let mut known = KNOWN_DESTINATIONS.lock().unwrap();
         known.ensure_loaded();
@@ -1518,7 +1523,7 @@ impl Identity {
         hash_material.extend_from_slice(&truncated_hash(public_key));
         if truncated_hash(&hash_material).as_slice() != dest_hash {
             log(
-                &format!("Received invalid announce for {}: Destination mismatch.", hexrep(dest_hash, true)),
+                format!("Received invalid announce for {}: Destination mismatch.", hexrep(dest_hash, true)),
                 crate::LOG_DEBUG,
                 false,
                 false,

@@ -92,7 +92,7 @@ impl WriterHandle {
                     }
                 }
                 log(
-                    &format!("[WRITER] thread for {} exiting", writer_name),
+                    format!("[WRITER] thread for {} exiting", writer_name),
                     LOG_NOTICE,
                     false,
                     false,
@@ -111,7 +111,7 @@ impl WriterHandle {
             Ok(()) => true,
             Err(TrySendError::Full(_)) => {
                 log(
-                    &format!(
+                    format!(
                         "[WRITER] backpressure on {} — dropping {} byte frame",
                         self.name,
                         bytes.len()
@@ -124,7 +124,7 @@ impl WriterHandle {
             }
             Err(TrySendError::Disconnected(_)) => {
                 log(
-                    &format!("[WRITER] {} disconnected — frame dropped", self.name),
+                    format!("[WRITER] {} disconnected — frame dropped", self.name),
                     LOG_WARNING,
                     false,
                     false,

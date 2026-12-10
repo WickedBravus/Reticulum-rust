@@ -488,8 +488,7 @@ impl<O: ChannelOutletBase + 'static> Channel<O> {
         ring: &mut VecDeque<Envelope<O>>,
         next_rx_sequence: u16,
     ) -> Result<bool, ChannelException> {
-        let mut i = 0usize;
-        for existing in ring.iter() {
+        for (i, existing) in ring.iter().enumerate() {
             if envelope.sequence == existing.sequence {
                 log(
                     format!("Envelope: Emplacement of duplicate envelope with sequence {}", envelope.sequence),
@@ -507,8 +506,6 @@ impl<O: ChannelOutletBase + 'static> Channel<O> {
                 envelope.tracked = true;
                 return Ok(true);
             }
-
-            i += 1;
         }
 
         envelope.tracked = true;
@@ -520,7 +517,7 @@ impl<O: ChannelOutletBase + 'static> Channel<O> {
         if from >= to {
             (from - to) as u32
         } else {
-            (from as u32 + Self::SEQ_MODULUS - to as u32) as u32
+            from as u32 + Self::SEQ_MODULUS - to as u32
         }
     }
 

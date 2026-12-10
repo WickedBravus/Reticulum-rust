@@ -135,10 +135,12 @@ pub const RATCHET_INTERVAL: u64 = 30 * 60; // 30 minutes in seconds
 pub const PR_TAG_WINDOW: u64 = 30;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Default)]
 pub enum DestinationType {
 	Single = 0x00,
 	Group = 0x01,
-	Plain = 0x02,
+	#[default]
+ Plain = 0x02,
 	Link = 0x03,
 }
 
@@ -148,11 +150,6 @@ pub enum Direction {
 	OUT = 0x12,
 }
 
-impl Default for DestinationType {
-	fn default() -> Self {
-		DestinationType::Plain
-	}
-}
 
 /// Type aliases for callback functions
 pub type PacketCallback = Box<dyn Fn(&[u8], &Packet) + Send>;
@@ -432,7 +429,7 @@ impl Destination {
 	pub fn hash_from_name_and_identity(name: &str, identity: Option<&Identity>) -> Vec<u8> {
 		let (app_name, aspects) = Self::app_and_aspects_from_name(name);
 		let aspect_strs: Vec<&str> = aspects.iter().map(|s| s.as_str()).collect();
-		let identity_bytes = identity.and_then(|i| i.hash.as_ref().map(|h| h.as_slice()));
+		let identity_bytes = identity.and_then(|i| i.hash.as_deref());
 		Self::hash(identity_bytes, &app_name, &aspect_strs)
 	}
 
@@ -777,7 +774,7 @@ impl Destination {
 			.unwrap_or_else(|e| e.into_inner())
 			.link_cost
 			.unwrap_or_else(crate::transport::Transport::lr_cost);
-		cost.max(0.0).min(crate::transport::STAMP_COST_CAP)
+		cost.clamp(0.0, crate::transport::STAMP_COST_CAP)
 	}
 
 	/// Ensure a valid destination stamp meeting `target_value()` exists, loading
@@ -823,7 +820,7 @@ impl Destination {
 		})?;
 		if !crate::stamps::store_destination_stamp(&self.hash, &stamp, value) {
 			crate::log(
-				&format!("Could not persist destination stamp for {}", self.hexhash),
+				format!("Could not persist destination stamp for {}", self.hexhash),
 				crate::LOG_WARNING,
 				false,
 				false,
@@ -834,7 +831,7 @@ impl Destination {
 		self.stamp = Some(stamp.clone());
 		self.stamp_value = Some(value);
 		crate::log(
-			&format!("Generated and persisted stamp with value {:.2} for {}", value, self.hexhash),
+			format!("Generated and persisted stamp with value {:.2} for {}", value, self.hexhash),
 			crate::LOG_DEBUG,
 			false,
 			false,
@@ -988,7 +985,7 @@ impl Destination {
 			if now <= shared.announce_timebase {
 				if shared.timebase_deferred_waiting {
 					crate::log(
-						&format!(
+						format!(
 							"Timebase-equivalent announce emission with already deferred announce attempted on {}, dropping",
 							self.hexhash
 						),
@@ -998,7 +995,7 @@ impl Destination {
 					);
 				} else {
 					crate::log(
-						&format!(
+						format!(
 							"Timebase-equivalent announce emission attempted on {}, deferring",
 							self.hexhash
 						),
@@ -1029,7 +1026,7 @@ impl Destination {
 							true,
 						) {
 							crate::log(
-								&format!("Error while processing timebase-deferred announce: {}", e),
+								format!("Error while processing timebase-deferred announce: {}", e),
 								crate::LOG_ERROR,
 								false,
 								false,
@@ -1047,9 +1044,9 @@ impl Destination {
 		let announce_data = if path_response && tag.is_some() {
 			if let Some(cached) = tag.as_ref().and_then(|t| self.path_responses.get(t)) {
 				crate::log(
-					&format!(
+					format!(
 						"Using cached announce data for answering path request with tag {}",
-						crate::hexrep(tag.as_ref().map(|v| v.as_slice()).unwrap_or(&[]), true)
+						crate::hexrep(tag.as_deref().unwrap_or(&[]), true)
 					),
 					crate::LOG_EXTREME,
 					false,
@@ -1069,7 +1066,7 @@ impl Destination {
 		let _public_key = identity.get_public_key()?;
 
 		let context = if path_response { PATHRESPONSE } else { NONE };
-		let has_ratchet = self.ratchets.as_ref().map_or(false, |r| !r.is_empty());
+		let has_ratchet = self.ratchets.as_ref().is_some_and(|r| !r.is_empty());
 		let context_flag = if has_ratchet { FLAG_SET } else { FLAG_UNSET };
 
 		// Create announce packet
@@ -1246,7 +1243,7 @@ impl Destination {
 	/// Handle incoming link request
 	pub fn incoming_link_request(&mut self, _data: &[u8], _packet: &Packet) -> Result<(), String> {
 		if !self.accept_link_requests {
-			crate::log(&format!("[DEST] incoming_link_request: REJECTED accept_link_requests=false dest={}", crate::hexrep(&self.hash, false)), crate::LOG_NOTICE, false, false);
+			crate::log(format!("[DEST] incoming_link_request: REJECTED accept_link_requests=false dest={}", crate::hexrep(&self.hash, false)), crate::LOG_NOTICE, false, false);
 			return Ok(());
 		}
 
@@ -1255,7 +1252,7 @@ impl Destination {
 		let requested_link_id = crate::link::link_id_from_lr_packet(_packet);
 		if self.links.iter().any(|l| l.link_id == requested_link_id && l.status != crate::link::STATE_CLOSED) {
 			crate::log(
-				&format!(
+				format!(
 					"[DEST] incoming_link_request: duplicate suppressed link_id={} dest={}",
 					crate::hexrep(&requested_link_id, false),
 					crate::hexrep(&self.hash, false)
@@ -1269,7 +1266,7 @@ impl Destination {
 
 		if crate::link::get_runtime_link_handle(&requested_link_id).is_some() {
 			crate::log(
-				&format!(
+				format!(
 					"[DEST] incoming_link_request: runtime duplicate suppressed link_id={} dest={}",
 					crate::hexrep(&requested_link_id, false),
 					crate::hexrep(&self.hash, false)
@@ -1281,16 +1278,16 @@ impl Destination {
 			return Ok(());
 		}
 		
-		crate::log(&format!("[DEST] incoming_link_request: data_len={} dest={}", _data.len(), crate::hexrep(&self.hash, false)), crate::LOG_NOTICE, false, false);
+		crate::log(format!("[DEST] incoming_link_request: data_len={} dest={}", _data.len(), crate::hexrep(&self.hash, false)), crate::LOG_NOTICE, false, false);
 		
 		// Validate the link request and create Link if valid
 		match crate::link::Link::validate_request(self, _data, _packet) {
 			Ok(link) => {
-				crate::log(&format!("[DEST] incoming_link_request: link created link_id={}", crate::hexrep(&link.link_id, false)), crate::LOG_NOTICE, false, false);
+				crate::log(format!("[DEST] incoming_link_request: link created link_id={}", crate::hexrep(&link.link_id, false)), crate::LOG_NOTICE, false, false);
 				self.links.push(link);
 			}
 			Err(e) => {
-				crate::log(&format!("[DEST] incoming_link_request: validate_request FAILED: {}", e), crate::LOG_NOTICE, false, false);
+				crate::log(format!("[DEST] incoming_link_request: validate_request FAILED: {}", e), crate::LOG_NOTICE, false, false);
 			}
 		}
 		
@@ -1485,11 +1482,11 @@ impl Destination {
 		if let Some(mirror_path) = self.ratchets_mirror_path.as_ref() {
 			match write_ratchet_file_atomically(mirror_path, &file_data) {
 				Ok(()) => crate::log(
-					&format!("[RATCHET] mirrored {} ratchets to {}", ratchets.len(), mirror_path),
+					format!("[RATCHET] mirrored {} ratchets to {}", ratchets.len(), mirror_path),
 					crate::LOG_DEBUG, false, false,
 				),
 				Err(e) => crate::log(
-					&format!("[RATCHET] MIRROR WRITE FAILED for {} -> {}: {} (the primary ratchet file was written; the mirror's reader will not have the newest ratchet)", ratchets_path, mirror_path, e),
+					format!("[RATCHET] MIRROR WRITE FAILED for {} -> {}: {} (the primary ratchet file was written; the mirror's reader will not have the newest ratchet)", ratchets_path, mirror_path, e),
 					crate::LOG_CRITICAL, false, false,
 				),
 			}
@@ -1501,7 +1498,7 @@ impl Destination {
 	/// Reload ratchets from file with signature validation (Python: _reload_ratchets)
 	fn _reload_ratchets(&mut self, ratchets_path: &str) -> Result<(), String> {
 		use std::path::Path;
-		crate::log(&format!("[RATCHET] _reload_ratchets: path={} exists={}", ratchets_path, Path::new(ratchets_path).exists()), crate::LOG_NOTICE, false, false);
+		crate::log(format!("[RATCHET] _reload_ratchets: path={} exists={}", ratchets_path, Path::new(ratchets_path).exists()), crate::LOG_NOTICE, false, false);
 		if Path::new(ratchets_path).exists() {
 			let load_attempt = |identity: &Identity| -> Result<Vec<Vec<u8>>, String> {
 				let file_data = std::fs::read(ratchets_path)
@@ -1519,12 +1516,12 @@ impl Destination {
 			let result = load_attempt(identity);
 			match result {
 				Ok(ratchets) => {
-					crate::log(&format!("[RATCHET] Loaded {} ratchets from {}", ratchets.len(), ratchets_path), crate::LOG_NOTICE, false, false);
+					crate::log(format!("[RATCHET] Loaded {} ratchets from {}", ratchets.len(), ratchets_path), crate::LOG_NOTICE, false, false);
 					self.ratchets = Some(ratchets);
 					self.ratchets_path = Some(ratchets_path.to_string());
 				}
 				Err(e) => {
-					crate::log(&format!("First ratchet load attempt failed: {}. Retrying in 500ms.", e), crate::LOG_ERROR, false, false);
+					crate::log(format!("First ratchet load attempt failed: {}. Retrying in 500ms.", e), crate::LOG_ERROR, false, false);
 					std::thread::sleep(std::time::Duration::from_millis(500));
 					match load_attempt(identity) {
 						Ok(ratchets) => {
@@ -1533,7 +1530,7 @@ impl Destination {
 							self.ratchets_path = Some(ratchets_path.to_string());
 						}
 						Err(e2) => {
-							crate::log(&format!("Ratchet file at {} could not be loaded: {}", ratchets_path, e2), crate::LOG_CRITICAL, false, false);
+							crate::log(format!("Ratchet file at {} could not be loaded: {}", ratchets_path, e2), crate::LOG_CRITICAL, false, false);
 							self.ratchets = Some(Vec::new());
 							self.ratchets_path = Some(ratchets_path.to_string());
 						}
@@ -1542,7 +1539,7 @@ impl Destination {
 			}
 		} else {
 			// Initialize new ratchet file
-			crate::log(&format!("[RATCHET] No existing ratchet file at {}, initialising empty", ratchets_path), crate::LOG_NOTICE, false, false);
+			crate::log(format!("[RATCHET] No existing ratchet file at {}, initialising empty", ratchets_path), crate::LOG_NOTICE, false, false);
 			self.ratchets = Some(Vec::new());
 			self.ratchets_path = Some(ratchets_path.to_string());
 			let _ = self._persist_ratchets();
@@ -1670,7 +1667,7 @@ impl Destination {
 				}
 				let dest_ratchets_clone = self.ratchets.clone();
 				let first_result = if let Some(identity) = self.identity.as_mut() {
-					let dr = dest_ratchets_clone.as_ref().map(|r| r.as_slice());
+					let dr = dest_ratchets_clone.as_deref();
 					identity.decrypt_with_ratchets(ciphertext, dr)
 				} else {
 					return Err("No identity for decryption".to_string());
@@ -1684,15 +1681,15 @@ impl Destination {
 				// ANOTHER PROCESS changed (the iOS NSE's frozen copy reads the
 				// mirror the app writes; set_ratchets_frozen). Rotations in this
 				// process were adopted above.
-				crate::log(&format!("[RATCHET] decrypt failed with {} ratchets, reloading from disk...",
+				crate::log(format!("[RATCHET] decrypt failed with {} ratchets, reloading from disk...",
 					self.ratchets.as_ref().map(|r| r.len()).unwrap_or(0)), crate::LOG_NOTICE, false, false);
 				if let Some(ratchets_path) = self.ratchets_path.clone() {
 					let _ = self._reload_ratchets(&ratchets_path);
 				}
 				let dest_ratchets_clone = self.ratchets.clone();
-				crate::log(&format!("[RATCHET] after reload: {} ratchets", dest_ratchets_clone.as_ref().map(|r| r.len()).unwrap_or(0)), crate::LOG_NOTICE, false, false);
+				crate::log(format!("[RATCHET] after reload: {} ratchets", dest_ratchets_clone.as_ref().map(|r| r.len()).unwrap_or(0)), crate::LOG_NOTICE, false, false);
 				let retry_result = if let Some(identity) = self.identity.as_mut() {
-					let dr = dest_ratchets_clone.as_ref().map(|r| r.as_slice());
+					let dr = dest_ratchets_clone.as_deref();
 					identity.decrypt_with_ratchets(ciphertext, dr)
 				} else {
 					return Err("No identity for decryption".to_string());

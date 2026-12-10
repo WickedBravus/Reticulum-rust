@@ -9,7 +9,6 @@ use std::thread;
 /// Provides UDP broadcast/multicast communication for local area networks.
 /// Can receive on one address/port and forward to another, enabling
 /// flexible network topologies.
-
 pub struct UdpInterface {
     pub base: Interface,
     pub bind_ip: String,
@@ -100,34 +99,38 @@ impl UdpInterface {
         Ok(interface)
     }
 
-    /// Get the IP address for a network interface
-    pub fn get_address_for_if(_name: &str) -> String {
-        // TODO: Implement proper network interface enumeration
-        // For now, return a placeholder
-        #[cfg(target_os = "linux")]
-        {
-            // Use pnet or similar crate to get interface info
-            "0.0.0.0".to_string()
+    /// Get the IPv4 address for a named network interface via OS interface enumeration.
+    pub fn get_address_for_if(name: &str) -> String {
+        if let Ok(ifaces) = if_addrs::get_if_addrs() {
+            for iface in ifaces {
+                if iface.name == name {
+                    if let if_addrs::IfAddr::V4(v4) = iface.addr {
+                        return v4.ip.to_string();
+                    }
+                }
+            }
         }
-        #[cfg(not(target_os = "linux"))]
-        {
-            "0.0.0.0".to_string()
-        }
+        "0.0.0.0".to_string()
     }
 
-    /// Get the broadcast address for a network interface
-    pub fn get_broadcast_for_if(_name: &str) -> String {
-        // TODO: Implement proper network interface enumeration
-        // For now, return standard broadcast
-        #[cfg(target_os = "linux")]
-        {
-            // Use pnet or similar to get interface broadcast address
-            "255.255.255.255".to_string()
+    /// Get the IPv4 broadcast address for a named network interface via OS interface enumeration.
+    pub fn get_broadcast_for_if(name: &str) -> String {
+        if let Ok(ifaces) = if_addrs::get_if_addrs() {
+            for iface in ifaces {
+                if iface.name == name {
+                    if let if_addrs::IfAddr::V4(v4) = iface.addr {
+                        if let Some(bcast) = v4.broadcast {
+                            return bcast.to_string();
+                        }
+                        let ip = u32::from(v4.ip);
+                        let mask = u32::from(v4.netmask);
+                        let computed = std::net::Ipv4Addr::from((ip & mask) | !mask);
+                        return computed.to_string();
+                    }
+                }
+            }
         }
-        #[cfg(not(target_os = "linux"))]
-        {
-            "255.255.255.255".to_string()
-        }
+        "255.255.255.255".to_string()
     }
 
     /// Start the UDP server to receive packets
@@ -199,20 +202,17 @@ impl UdpInterface {
         Ok(())
     }
 
-    /// Get interface description string
-    pub fn to_string(&self) -> String {
-        format!(
-            "UDPInterface[{}/{}:{}]",
-            self.base.name.as_ref().unwrap_or(&"unnamed".to_string()),
-            self.bind_ip,
-            self.bind_port
-        )
-    }
 }
 
 impl std::fmt::Display for UdpInterface {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.to_string())
+        write!(
+            f,
+            "UDPInterface[{}/{}:{}]",
+            self.base.name.as_deref().unwrap_or("unnamed"),
+            self.bind_ip,
+            self.bind_port
+        )
     }
 }
 

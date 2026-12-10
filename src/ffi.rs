@@ -30,7 +30,7 @@ static HANDLES: Lazy<Mutex<HashMap<u64, Box<dyn Any + Send>>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
 
 thread_local! {
-    static LAST_ERROR: std::cell::RefCell<Option<String>> = std::cell::RefCell::new(None);
+    static LAST_ERROR: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
 }
 
 /// Store a value in the handle registry and return its handle (always ≥ 1).
@@ -327,14 +327,12 @@ pub fn interface_online(name: &str) -> i32 {
 ///
 /// * `destination_hash`  16-byte truncated RNS hash of the destination.
 /// * `refresh_secs`      Periodic refresh interval in seconds, also the
-///                       minimum period between automatic announces per
-///                       interface. `0.0` means no periodic refresh; the
-///                       destination is still announced once when an
-///                       interface comes online (at most once per 30 min
-///                       there). The application's own announces are never held.
+///   minimum period between automatic announces per interface. `0.0` means no
+///   periodic refresh; the destination is still announced once when an
+///   interface comes online (at most once per 30 min there). The application's
+///   own announces are never held.
 /// * `app_data`          Optional app_data attached to each announce.
-///                       Pass `None` to use the destination's configured
-///                       app_data.
+///   Pass `None` to use the destination's configured app_data.
 pub fn transport_publish_destination(
     destination_hash: &[u8],
     refresh_secs: f64,
@@ -993,7 +991,7 @@ pub fn link_request_within(
             ResponseWaitStep::Ceiling => {
                 let ceiling_secs = ceiling_secs.unwrap_or_default();
                 crate::log(
-                    &format!(
+                    format!(
                         "[REQ] '{}' reached the caller's ceiling of {:.1}s before its response was in: tearing the link down",
                         path, ceiling_secs,
                     ),
@@ -1004,7 +1002,7 @@ pub fn link_request_within(
             }
             ResponseWaitStep::Stale(silence) => {
                 crate::log(
-                    &format!(
+                    format!(
                         "[REQ] the response to '{}' has been silent for {:.1}s, longer than the link's stale time ({:.1}s): tearing the link down",
                         path, silence, stale_after,
                     ),
@@ -1139,7 +1137,7 @@ impl ResponseWait {
                 return ResponseWaitStep::Stale(silence);
             }
         }
-        if ceiling.map_or(false, |ceiling| now >= ceiling) {
+        if ceiling.is_some_and(|ceiling| now >= ceiling) {
             return ResponseWaitStep::Ceiling;
         }
         ResponseWaitStep::Waiting
@@ -1153,7 +1151,7 @@ impl ResponseWait {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(any(debug_assertions, test))]
     fn violations(&self) -> Vec<String> {
         self.lock().violations.clone()
     }

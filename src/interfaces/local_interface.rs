@@ -7,6 +7,46 @@ use std::thread;
 use std::time::Duration;
 use std::os::unix::net::UnixStream;
 
+/// Bind a Unix domain socket listener supporting Linux abstract namespace (`\0...`).
+pub fn bind_unix_socket(socket_path: &str) -> std::io::Result<UnixListener> {
+    #[cfg(target_os = "linux")]
+    if let Some(abstract_name) = socket_path.strip_prefix('\0') {
+        use std::os::linux::net::SocketAddrExt;
+        use std::os::unix::net::SocketAddr;
+        let addr = SocketAddr::from_abstract_name(abstract_name.as_bytes())?;
+        return UnixListener::bind_addr(&addr);
+    }
+    if socket_path.starts_with('\0') {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "Abstract Unix sockets are only supported on Linux",
+        ));
+    }
+    let path_buf = std::path::PathBuf::from(socket_path);
+    if path_buf.exists() {
+        let _ = std::fs::remove_file(&path_buf);
+    }
+    UnixListener::bind(socket_path)
+}
+
+/// Connect to a Unix domain socket supporting Linux abstract namespace (`\0...`).
+pub fn connect_unix_socket(socket_path: &str) -> std::io::Result<UnixStream> {
+    #[cfg(target_os = "linux")]
+    if let Some(abstract_name) = socket_path.strip_prefix('\0') {
+        use std::os::linux::net::SocketAddrExt;
+        use std::os::unix::net::SocketAddr;
+        let addr = SocketAddr::from_abstract_name(abstract_name.as_bytes())?;
+        return UnixStream::connect_addr(&addr);
+    }
+    if socket_path.starts_with('\0') {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "Abstract Unix sockets are only supported on Linux",
+        ));
+    }
+    UnixStream::connect(socket_path)
+}
+
 /// HDLC framing for Local Interface
 /// Same as PipeInterface - simplified HDLC for packet boundaries
 pub struct Hdlc;
@@ -195,8 +235,8 @@ impl LocalClientInterface {
     /// Connect to the shared instance
     fn connect(&mut self) -> Result<(), String> {
         if let Some(ref socket_path) = self.socket_path {
-            let stream = UnixStream::connect(socket_path)
-                .map_err(|e| format!("Failed to connect to Unix socket {}: {}", socket_path, e))?;
+            let stream = connect_unix_socket(socket_path)
+                .map_err(|e| format!("Failed to connect to Unix socket {}: {}", socket_path.trim_start_matches('\0'), e))?;
             self.socket = Some(Box::new(stream));
         } else if let (Some(ref ip), Some(port)) = (&self.target_ip, self.target_port) {
             let addr = format!("{}:{}", ip, port);
@@ -239,12 +279,12 @@ impl LocalClientInterface {
             match self.connect() {
                 Ok(_) => {
                     if !self.never_connected {
-                        println!("Reconnected socket for {}", self.to_string());
+                        println!("Reconnected socket for {}", self);
                     }
                     break;
                 }
                 Err(e) => {
-                    eprintln!("Connection attempt {} for {} failed: {}", attempts, self.to_string(), e);
+                    eprintln!("Connection attempt {} for {} failed: {}", attempts, self, e);
                 }
             }
         }
@@ -363,7 +403,7 @@ impl LocalClientInterface {
     fn discard_overlong_frame_buffer(&mut self, hw_mtu: usize) {
         if crate::interfaces::interface::frame_buffer_exceeded(self.frame_buffer.len(), hw_mtu) {
             crate::log(
-                &format!(
+                format!(
                     "Dropping {} B of unterminated frame data on {}",
                     self.frame_buffer.len(),
                     self.base.name.as_deref().unwrap_or("LocalInterface")
@@ -387,7 +427,7 @@ impl LocalClientInterface {
                         // Connection closed
                         self.base.online = false;
                         if self.is_connected_to_shared_instance && !self.detached {
-                            println!("Socket for {} was closed, attempting to reconnect...", self.to_string());
+                            println!("Socket for {} was closed, attempting to reconnect...", self);
                             // TODO: call RNS.Transport.shared_connection_disappeared()
                             self.reconnect();
                             // Continue loop to read from reconnected socket
@@ -405,7 +445,7 @@ impl LocalClientInterface {
                         self.base.online = false;
                         eprintln!("Interface error: {}", e);
                         if self.is_connected_to_shared_instance && !self.detached {
-                            println!("Socket for {} had error ({}), attempting to reconnect...", self.to_string(), e);
+                            println!("Socket for {} had error ({}), attempting to reconnect...", self, e);
                             self.reconnect();
                         } else {
                             return Err(format!("Read error: {}", e));
@@ -436,16 +476,6 @@ impl LocalClientInterface {
         self.socket = None;
     }
 
-    /// Get string representation
-    pub fn to_string(&self) -> String {
-        if let Some(ref path) = self.socket_path {
-            format!("LocalInterface[{}]", path.trim_start_matches('\0'))
-        } else if let Some(port) = self.target_port {
-            format!("LocalInterface[{}]", port)
-        } else {
-            "LocalInterface[unknown]".to_string()
-        }
-    }
 }
 
 /// Local Server Interface
@@ -517,19 +547,9 @@ impl LocalServerInterface {
         base.online = false;
         base.autoconfigure_mtu = true;
 
-        let path = if socket_path.starts_with('\0') {
-            return Err("Abstract Unix sockets are not supported".to_string());
-        } else {
-            socket_path.clone()
-        };
-
-        let path_buf = std::path::PathBuf::from(&path);
-        if path_buf.exists() {
-            let _ = std::fs::remove_file(&path_buf);
-        }
-
-        let listener = UnixListener::bind(&path)
-            .map_err(|e| format!("Failed to bind to {}: {}", path, e))?;
+        let path = socket_path.clone();
+        let listener = bind_unix_socket(&path)
+            .map_err(|e| format!("Failed to bind to {}: {}", path.trim_start_matches('\0'), e))?;
 
         let listener_arc = Arc::new(listener);
         let clients = Arc::new(Mutex::new(0));
@@ -634,27 +654,32 @@ impl LocalServerInterface {
         }
     }
 
-    /// Get string representation
-    pub fn to_string(&self) -> String {
-        if let Some(ref path) = self.socket_path {
-            format!("Shared Instance[{}]", path.trim_start_matches('\0'))
-        } else if let Some(port) = self.bind_port {
-            format!("Shared Instance[{}]", port)
-        } else {
-            "Shared Instance[unknown]".to_string()
-        }
-    }
 }
 
 impl std::fmt::Display for LocalClientInterface {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.to_string())
+        let s: String = {
+        if let Some(ref path) = self.socket_path {
+            format!("LocalInterface[{}]", path.trim_start_matches('\0'))
+        } else if let Some(port) = self.target_port {
+            format!("LocalInterface[{}]", port)
+        } else {
+            "LocalInterface[unknown]".to_string()
+        }
+    };
+        write!(f, "{}", s)
     }
 }
 
 impl std::fmt::Display for LocalServerInterface {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.to_string())
+        if let Some(ref path) = self.socket_path {
+            write!(f, "Shared Instance[{}]", path.trim_start_matches('\0'))
+        } else if let Some(port) = self.bind_port {
+            write!(f, "Shared Instance[{}]", port)
+        } else {
+            write!(f, "Shared Instance[unknown]")
+        }
     }
 }
 
@@ -683,8 +708,8 @@ mod tests {
         iface.frame_buffer.extend_from_slice(&framed(&[0x41u8; 3]));
         iface.frame_buffer.extend_from_slice(&framed(&vec![0x41u8; min]));
         iface.frame_buffer.extend_from_slice(&framed(&vec![0x42u8; min + 1]));
-        iface.frame_buffer.extend_from_slice(&framed(&vec![0x43u8; 64]));
-        iface.frame_buffer.extend_from_slice(&framed(&vec![0x44u8; 65]));
+        iface.frame_buffer.extend_from_slice(&framed(&[0x43u8; 64]));
+        iface.frame_buffer.extend_from_slice(&framed(&[0x44u8; 65]));
 
         let frames = iface.drain_frames();
         assert_eq!(

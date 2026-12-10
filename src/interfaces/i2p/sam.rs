@@ -105,7 +105,7 @@ impl SamConnection {
             let mut line = String::new();
             reader.read_line(&mut line)?;
             
-            SamMessage::parse(&line.trim())
+            SamMessage::parse(line.trim())
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
         } else {
             Err(io::Error::new(io::ErrorKind::NotConnected, "Not connected to SAM"))
@@ -136,8 +136,7 @@ impl SamConnection {
                 Err(io::Error::new(io::ErrorKind::InvalidData, "No VALUE in NAMING LOOKUP reply"))
             }
         } else {
-            Err(io::Error::new(io::ErrorKind::Other, 
-                format!("NAMING LOOKUP failed: {:?}", reply.get("RESULT"))))
+            Err(io::Error::other(format!("NAMING LOOKUP failed: {:?}", reply.get("RESULT"))))
         }
     }
 
@@ -158,7 +157,7 @@ impl SamConnection {
                 Err(io::Error::new(io::ErrorKind::InvalidData, "No PRIV in DEST GENERATE reply"))
             }
         } else {
-            Err(io::Error::new(io::ErrorKind::Other, "DEST GENERATE failed"))
+            Err(io::Error::other("DEST GENERATE failed"))
         }
     }
 
@@ -207,14 +206,13 @@ impl SamConnection {
         if reply.is_ok() {
             if let Some(dest_value) = reply.get("DESTINATION") {
                 Ok(Destination::from_private_key(dest_value))
-            } else if destination.is_some() {
-                Ok(destination.unwrap().clone())
+            } else if let Some(dest) = destination {
+                Ok(dest.clone())
             } else {
                 Err(io::Error::new(io::ErrorKind::InvalidData, "No DESTINATION in SESSION CREATE reply"))
             }
         } else {
-            Err(io::Error::new(io::ErrorKind::Other, 
-                format!("SESSION CREATE failed: {:?}", reply.get("RESULT"))))
+            Err(io::Error::other(format!("SESSION CREATE failed: {:?}", reply.get("RESULT"))))
         }
     }
 
@@ -237,11 +235,10 @@ impl SamConnection {
             if let Some(stream) = guard.take() {
                 Ok(stream)
             } else {
-                Err(io::Error::new(io::ErrorKind::Other, "Stream was taken"))
+                Err(io::Error::other("Stream was taken"))
             }
         } else {
-            Err(io::Error::new(io::ErrorKind::Other, 
-                format!("STREAM CONNECT failed: {:?}", reply.get("RESULT"))))
+            Err(io::Error::other(format!("STREAM CONNECT failed: {:?}", reply.get("RESULT"))))
         }
     }
 
@@ -261,11 +258,10 @@ impl SamConnection {
             if let Some(stream) = guard.take() {
                 Ok(stream)
             } else {
-                Err(io::Error::new(io::ErrorKind::Other, "Stream was taken"))
+                Err(io::Error::other("Stream was taken"))
             }
         } else {
-            Err(io::Error::new(io::ErrorKind::Other, 
-                format!("STREAM ACCEPT failed: {:?}", reply.get("RESULT"))))
+            Err(io::Error::other(format!("STREAM ACCEPT failed: {:?}", reply.get("RESULT"))))
         }
     }
 

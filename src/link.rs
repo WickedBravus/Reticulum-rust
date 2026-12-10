@@ -32,6 +32,135 @@ impl std::fmt::Display for LinkGone {
 
 impl std::error::Error for LinkGone {}
 
+/// Packet wrapper for `ChannelOutletBase` over a Reticulum `Link`.
+#[derive(Clone)]
+pub struct LinkChannelPacket {
+    pub raw: Vec<u8>,
+    pub packet_hash: Option<Vec<u8>>,
+    pub receipt: Option<crate::packet::PacketReceipt>,
+}
+
+/// `ChannelOutletBase` implementation backed by a live `LinkHandle`.
+///
+/// RTT and MDU are cached in lock-free atomics so `Channel::new` and packet
+/// framing never perform a synchronous actor round-trip back into the `Link`
+/// actor (which would self-deadlock when `get_channel()` runs inside the actor).
+#[derive(Clone)]
+pub struct LinkChannelOutlet {
+    link: LinkHandle,
+    rtt_bits: Arc<std::sync::atomic::AtomicU64>,
+    mdu_cached: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl LinkChannelOutlet {
+    pub fn new(link: LinkHandle) -> Self {
+        Self::with_metrics(link, 0.5, MDU)
+    }
+
+    pub fn with_metrics(link: LinkHandle, rtt: f64, mdu: usize) -> Self {
+        Self {
+            link,
+            rtt_bits: Arc::new(std::sync::atomic::AtomicU64::new(rtt.to_bits())),
+            mdu_cached: Arc::new(std::sync::atomic::AtomicUsize::new(mdu)),
+        }
+    }
+
+    pub fn update_metrics(&self, rtt: Option<f64>, mdu: usize) {
+        if let Some(r) = rtt {
+            self.rtt_bits.store(r.to_bits(), Ordering::Relaxed);
+        }
+        self.mdu_cached.store(mdu, Ordering::Relaxed);
+    }
+}
+
+impl crate::channel::ChannelOutletBase for LinkChannelOutlet {
+    type Packet = LinkChannelPacket;
+
+    fn send(&self, data: &[u8]) -> Self::Packet {
+        match self.link.send_channel_packet(data) {
+            Ok((packet_hash, receipt)) => LinkChannelPacket {
+                raw: data.to_vec(),
+                packet_hash,
+                receipt,
+            },
+            Err(_) => LinkChannelPacket {
+                raw: data.to_vec(),
+                packet_hash: None,
+                receipt: None,
+            },
+        }
+    }
+
+    fn resend(&self, packet: &Self::Packet) {
+        let _ = self.link.send_channel_packet(&packet.raw);
+    }
+
+    fn set_packet_delivered_callback(
+        &self,
+        packet: &Self::Packet,
+        callback: Option<Arc<dyn Fn(Self::Packet) + Send + Sync>>,
+    ) {
+        if let (Some(receipt), Some(cb)) = (&packet.receipt, callback) {
+            let pkt = packet.clone();
+            receipt.set_delivery_callback(Arc::new(move |_| {
+                cb(pkt.clone());
+            }));
+        }
+    }
+
+    fn set_packet_timeout_callback(
+        &self,
+        packet: &Self::Packet,
+        callback: Option<Arc<dyn Fn(Self::Packet) + Send + Sync>>,
+        timeout: Option<f64>,
+    ) {
+        if let Some(receipt) = &packet.receipt {
+            if let Some(t) = timeout {
+                receipt.set_timeout(t);
+            }
+            if let Some(cb) = callback {
+                let pkt = packet.clone();
+                receipt.set_timeout_callback(Arc::new(move |_| {
+                    cb(pkt.clone());
+                }));
+            }
+        }
+    }
+
+    fn get_packet_state(&self, packet: &Self::Packet) -> crate::channel::MessageState {
+        match &packet.receipt {
+            Some(r) => match r.get_status() {
+                crate::packet::PacketReceipt::DELIVERED => crate::channel::MessageState::Delivered,
+                crate::packet::PacketReceipt::FAILED => crate::channel::MessageState::Failed,
+                crate::packet::PacketReceipt::SENT => crate::channel::MessageState::Sent,
+                _ => crate::channel::MessageState::New,
+            },
+            None => crate::channel::MessageState::Failed,
+        }
+    }
+
+    fn get_packet_id(&self, packet: &Self::Packet) -> Option<Vec<u8>> {
+        packet.packet_hash.clone()
+    }
+
+    fn rtt(&self) -> f64 {
+        f64::from_bits(self.rtt_bits.load(Ordering::Relaxed))
+    }
+
+    fn mdu(&self) -> usize {
+        self.mdu_cached.load(Ordering::Relaxed)
+    }
+
+    fn is_usable(&self) -> bool {
+        self.link.status() == STATE_ACTIVE
+    }
+
+    fn timed_out(&self) {
+        self.link.teardown();
+    }
+}
+
+
 impl From<LinkGone> for String {
     fn from(_: LinkGone) -> String {
         "Link is gone".to_string()
@@ -166,6 +295,10 @@ enum LinkMsg {
     },
     SendPacket(Vec<u8>, Reply<Result<(), LinkGone>>),
     SendPacketWithReceipt(Vec<u8>, Reply<Result<Option<crate::packet::PacketReceipt>, LinkGone>>),
+    SendChannelPacket(Vec<u8>, Reply<Result<(Option<Vec<u8>>, Option<crate::packet::PacketReceipt>), LinkGone>>),
+    GetChannel(Reply<crate::channel::Channel<LinkChannelOutlet>>),
+    GetRtt(Reply<Option<f64>>),
+    GetMdu(Reply<Option<usize>>),
     Identify(Identity, Reply<Result<(), LinkGone>>),
     Initiate(Reply<Result<(), LinkGone>>),
 
@@ -450,6 +583,37 @@ impl LinkHandle {
         let (tx, rx) = oneshot();
         self.tx.send(LinkMsg::SendPacketWithReceipt(data.to_vec(), tx)).map_err(|_| LinkGone)?;
         rx.recv().map_err(|_| LinkGone)?
+    }
+
+    /// Send an encrypted `Packet::CHANNEL` (0x0E) packet over this link and return `(packet_hash, receipt)`.
+    pub fn send_channel_packet(
+        &self,
+        data: &[u8],
+    ) -> Result<(Option<Vec<u8>>, Option<crate::packet::PacketReceipt>), LinkGone> {
+        let (tx, rx) = oneshot();
+        self.tx.send(LinkMsg::SendChannelPacket(data.to_vec(), tx)).map_err(|_| LinkGone)?;
+        rx.recv().map_err(|_| LinkGone)?
+    }
+
+    /// Return (or lazily create) the `Channel<LinkChannelOutlet>` attached to this link.
+    pub fn get_channel(&self) -> Result<crate::channel::Channel<LinkChannelOutlet>, LinkGone> {
+        let (tx, rx) = oneshot();
+        self.tx.send(LinkMsg::GetChannel(tx)).map_err(|_| LinkGone)?;
+        rx.recv().map_err(|_| LinkGone)
+    }
+
+    /// Query the link's measured RTT in seconds.
+    pub fn rtt(&self) -> Option<f64> {
+        let (tx, rx) = oneshot();
+        self.tx.send(LinkMsg::GetRtt(tx)).ok()?;
+        rx.recv().ok().flatten()
+    }
+
+    /// Query the link's negotiated encrypted payload MDU in bytes.
+    pub fn mdu(&self) -> Option<usize> {
+        let (tx, rx) = oneshot();
+        self.tx.send(LinkMsg::GetMdu(tx)).ok()?;
+        rx.recv().ok().flatten()
     }
 
     /// Tear down this link.
@@ -791,7 +955,7 @@ fn actor_watchdog_tick(link: &mut Link, _self_handle: &LinkHandle) {
             if let Some(request_time) = link.request_time {
                 if now_seconds() >= request_time + link.establishment_timeout {
                     let state_name = if link.state == STATE_PENDING { "PENDING" } else { "HANDSHAKE" };
-                    crate::log(&format!("Link establishment timed out ({}): {}", state_name, crate::hexrep(&link.link_id, false)), crate::LOG_DEBUG, false, false);
+                    crate::log(format!("Link establishment timed out ({}): {}", state_name, crate::hexrep(&link.link_id, false)), crate::LOG_DEBUG, false, false);
                     link.teardown_reason = REASON_TIMEOUT;
                     link.teardown();
                 }
@@ -843,7 +1007,7 @@ fn actor_watchdog_tick(link: &mut Link, _self_handle: &LinkHandle) {
             let stale_at = link.stale_since.unwrap_or(0);
             let grace_secs = link.stale_grace as u64;
             if now >= stale_at + grace_secs.max(1) {
-                crate::log(&format!("Link timeout, tearing down {}", crate::hexrep(&link.link_id, false)), crate::LOG_DEBUG, false, false);
+                crate::log(format!("Link timeout, tearing down {}", crate::hexrep(&link.link_id, false)), crate::LOG_DEBUG, false, false);
                 // RNS/Link.py:765: a stale link that times out reports
                 // TEARDOWN_REASON_TIMEOUT, not the closing side.
                 link.teardown_reason = REASON_TIMEOUT;
@@ -966,7 +1130,7 @@ fn send_request_resource(
             Ok(resource) => Resource::advertise_shared(Arc::new(Mutex::new(resource))),
             Err(e) => {
                 crate::log(
-                    &format!(
+                    format!(
                         "[REQ] could not build {} resource for {}: {}",
                         if is_response { "response" } else { "request" },
                         crate::hexrep(&request_id, false),
@@ -1074,7 +1238,7 @@ fn actor_handle_message(link: &mut Link, rx: &mpsc::Receiver<LinkMsg>, self_hand
                 .request(path, data, response_cb, failed_cb, progress_cb, timeout, max_response_size)
                 .map_err(|e| {
                     crate::log(
-                        &format!("[LINK] request submission failed: {}", e),
+                        format!("[LINK] request submission failed: {}", e),
                         crate::LOG_NOTICE,
                         false,
                         false,
@@ -1090,6 +1254,20 @@ fn actor_handle_message(link: &mut Link, rx: &mpsc::Receiver<LinkMsg>, self_hand
         LinkMsg::SendPacketWithReceipt(data, reply) => {
             let result = link.send_packet_with_receipt(&data).map_err(|_| LinkGone);
             let _ = reply.send(result);
+        }
+        LinkMsg::SendChannelPacket(data, reply) => {
+            let result = link.send_channel_packet(&data).map_err(|_| LinkGone);
+            let _ = reply.send(result);
+        }
+        LinkMsg::GetChannel(reply) => {
+            let ch = link.get_channel_with_handle(self_handle.clone());
+            let _ = reply.send(ch);
+        }
+        LinkMsg::GetRtt(reply) => {
+            let _ = reply.send(link.get_rtt());
+        }
+        LinkMsg::GetMdu(reply) => {
+            let _ = reply.send(link.get_mdu());
         }
         LinkMsg::Identify(identity, reply) => {
             let result = link.identify(&identity).map_err(|_| LinkGone);
@@ -1156,7 +1334,7 @@ fn actor_handle_message(link: &mut Link, rx: &mpsc::Receiver<LinkMsg>, self_hand
 
         // --- Fire-and-forget ---
         LinkMsg::Teardown(caller) => {
-            crate::log(&format!("LINK teardown-caller link={} state={} from={}", crate::hexrep(&link.link_id, false), link.state, caller), crate::LOG_NOTICE, false, false);
+            crate::log(format!("LINK teardown-caller link={} state={} from={}", crate::hexrep(&link.link_id, false), link.state, caller), crate::LOG_NOTICE, false, false);
             link.teardown();
             self_handle.status_atomic.store(link.status, Ordering::Relaxed);
             // Actor exits.  link_closed callback is spawned on a new thread
@@ -1280,7 +1458,7 @@ fn actor_handle_message(link: &mut Link, rx: &mpsc::Receiver<LinkMsg>, self_hand
             // and traffic on a link that is ACTIVE already fires nothing.
             if was_stale && now_active {
                 crate::log(
-                    &format!("[LINK] link {} recovered from STALE: the peer was heard from again", crate::hexrep(&link.link_id, false)),
+                    format!("[LINK] link {} recovered from STALE: the peer was heard from again", crate::hexrep(&link.link_id, false)),
                     crate::LOG_NOTICE, false, false,
                 );
                 if let Some(cb) = link.callbacks.link_recovered.clone() {
@@ -1433,14 +1611,14 @@ pub fn register_runtime_link_handle(handle: LinkHandle) {
         links.insert(link_id, handle);
         if was_present {
             crate::log(
-                &format!("RUNTIME register link={} (replaced existing entry) total={}", link_id_hex, links.len()),
+                format!("RUNTIME register link={} (replaced existing entry) total={}", link_id_hex, links.len()),
                 crate::LOG_NOTICE,
                 false,
                 false,
             );
         } else {
             crate::log(
-                &format!("RUNTIME register link={} total={}", link_id_hex, links.len()),
+                format!("RUNTIME register link={} total={}", link_id_hex, links.len()),
                 crate::LOG_NOTICE,
                 false,
                 false,
@@ -1458,7 +1636,7 @@ pub fn register_runtime_link(link: Arc<Mutex<Link>>) {
 pub fn unregister_runtime_link(link_id: &[u8]) {
     if let Ok(mut links) = RUNTIME_LINKS.lock() {
         let removed = links.remove(link_id).is_some();
-        crate::log(&format!("RUNTIME unregister link={} removed={} remaining={}", crate::hexrep(link_id, false), removed, links.len()), crate::LOG_NOTICE, false, false);
+        crate::log(format!("RUNTIME unregister link={} removed={} remaining={}", crate::hexrep(link_id, false), removed, links.len()), crate::LOG_NOTICE, false, false);
     }
 }
 
@@ -1478,7 +1656,7 @@ pub fn teardown_all_runtime_links() -> usize {
         handle.teardown();
     }
     crate::log(
-        &format!("RUNTIME teardown_all: {} link(s) torn down", handles.len()),
+        format!("RUNTIME teardown_all: {} link(s) torn down", handles.len()),
         crate::LOG_NOTICE,
         false,
         false,
@@ -1522,7 +1700,7 @@ pub fn teardown_pending_links_to_destination(dest_hash: &[u8]) -> usize {
     let n = candidates.len();
     for handle in candidates {
         crate::log(
-            &format!(
+            format!(
                 "Cancelling pending link={} due to better path to dest={}",
                 crate::hexrep(&handle.link_id(), false),
                 crate::hexrep(dest_hash, false),
@@ -1553,7 +1731,7 @@ pub fn dispatch_runtime_packet(packet: &Packet) -> bool {
         Some(hash) => hash.clone(),
         None => return false,
     };
-    crate::log(&format!("[LINK-DISPATCH] packet type={} ctx={} dst={}", packet.packet_type, packet.context, crate::hexrep(&destination_hash, false)), crate::LOG_DEBUG, false, false);
+    crate::log(format!("[LINK-DISPATCH] packet type={} ctx={} dst={}", packet.packet_type, packet.context, crate::hexrep(&destination_hash, false)), crate::LOG_DEBUG, false, false);
 
     let handle = {
         let links = match RUNTIME_LINKS.lock() {
@@ -1583,7 +1761,7 @@ pub fn runtime_encrypt_for_destination(destination_hash: &[u8], plaintext: &[u8]
             Some(handle) => handle.clone(),
             None => {
                 let known: Vec<String> = links.keys().map(|k| crate::hexrep(k, false)).collect();
-                crate::log(&format!("RUNTIME encrypt FAILED: no link for {} known=[{}]", crate::hexrep(destination_hash, false), known.join(", ")), crate::LOG_WARNING, false, false);
+                crate::log(format!("RUNTIME encrypt FAILED: no link for {} known=[{}]", crate::hexrep(destination_hash, false), known.join(", ")), crate::LOG_WARNING, false, false);
                 return Err("No runtime link found for destination".to_string());
             }
         }
@@ -1609,7 +1787,7 @@ pub fn validate_runtime_proof_for_receipt(
         match links.get(destination_hash) {
             Some(handle) => handle.clone(),
             None => {
-                crate::log(&format!("validate_runtime_proof: no link for {}",
+                crate::log(format!("validate_runtime_proof: no link for {}",
                     crate::hexrep(destination_hash, false)), crate::LOG_DEBUG, false, false);
                 return false;
             }
@@ -1698,7 +1876,7 @@ pub const STALE_TIME: f64 = STALE_FACTOR * KEEPALIVE;
 /// The keepalive interval of a link whose round-trip time is `rtt`
 /// (RNS/Link.py __update_keepalive). Its stale time is this × `STALE_FACTOR`.
 pub fn keepalive_for_rtt(rtt: f64) -> f64 {
-    (rtt * (KEEPALIVE_MAX / KEEPALIVE_MAX_RTT)).min(KEEPALIVE_MAX).max(KEEPALIVE_MIN)
+    (rtt * (KEEPALIVE_MAX / KEEPALIVE_MAX_RTT)).clamp(KEEPALIVE_MIN, KEEPALIVE_MAX)
 }
 pub const WATCHDOG_MAX_SLEEP: f64 = 5.0;
 pub const REQUEST_TIMEOUT_CHECK_INTERVAL: f64 = 0.5;
@@ -1763,7 +1941,7 @@ pub fn mode_from_lr_packet(data: &[u8]) -> u8 {
 pub fn mode_from_lp_packet(data: &[u8]) -> u8 {
     let offset = identity::SIGLENGTH / 8 + ECPUBSIZE / 2;
     if data.len() > offset {
-        (data[offset] >> 5) as u8
+        data[offset] >> 5
     } else {
         MODE_DEFAULT
     }
@@ -1778,8 +1956,8 @@ pub fn link_id_from_lr_packet(packet: &Packet) -> Vec<u8> {
             hashable_part.truncate(hashable_part.len() - diff);
         }
     }
-    let result = identity::truncated_hash(&hashable_part);
-    result
+    
+    identity::truncated_hash(&hashable_part)
 }
 
 /// RNS/Link.py `callbacks.resource(advertisement) -> bool`.
@@ -2054,7 +2232,7 @@ pub struct Link {
     pub pending_remote_identified: bool,
     
     // Channel support
-    pub channel: Option<()>, // Placeholder for Channel integration
+    pub channel: Option<crate::channel::Channel<LinkChannelOutlet>>,
 
     /// Inbound DATA packets (plaintext + original packet) that arrived before
     /// `callbacks.packet` was set (e.g. between link activation and
@@ -2424,7 +2602,7 @@ impl Link {
         self.establishment_timeout = first_hop_timeout + ESTABLISHMENT_TIMEOUT_PER_HOP * (hops.max(1) as f64);
         self.expected_hops = Some(hops as usize);
         crate::log(
-            &format!(
+            format!(
                 "Link establishment timeout {:.1}s (first_hop={:.1}s, hops={}, per_hop={:.1}s)",
                 self.establishment_timeout, first_hop_timeout, hops, ESTABLISHMENT_TIMEOUT_PER_HOP
             ),
@@ -2695,7 +2873,7 @@ impl Link {
             let mut hash_input = self.link_id.clone();
             hash_input.extend_from_slice(shared_key);
             
-            for _ in 0..((length + 31) / 32) {
+            for _ in 0..length.div_ceil(32) {
                 let chunk = identity::full_hash(&hash_input);
                 derived.extend_from_slice(&chunk);
                 hash_input = chunk.to_vec();
@@ -2753,7 +2931,7 @@ impl Link {
         let mut proof_data = packet_hash.clone();
         proof_data.extend_from_slice(&signature);
 
-        crate::log(&format!("prove_packet hash={} link={} proof_len={} iface={:?}",
+        crate::log(format!("prove_packet hash={} link={} proof_len={} iface={:?}",
             crate::hexrep(&packet_hash, false),
             crate::hexrep(&self.link_id, false),
             proof_data.len(),
@@ -3086,7 +3264,7 @@ impl Link {
         // Drain early-arrival queue
         if self.callbacks.packet.is_some() && !self.early_packets.is_empty() {
             let queued: Vec<(Vec<u8>, Packet)> = std::mem::take(&mut self.early_packets);
-            crate::log(&format!("[LINK] draining {} early packet(s) on link={}",
+            crate::log(format!("[LINK] draining {} early packet(s) on link={}",
                 queued.len(), crate::hexrep(&self.link_id, false)),
                 crate::LOG_NOTICE, false, false);
             for (_plaintext, packet) in &queued {
@@ -3094,12 +3272,13 @@ impl Link {
             }
             // Fire callbacks outside the tight loop so prove_packet
             // results are already on the wire.
-            let cb = self.callbacks.packet.as_ref().unwrap().clone();
-            for (plaintext, packet) in queued {
-                let cb2 = cb.clone();
-                std::thread::spawn(move || {
-                    cb2(&plaintext, &packet);
-                });
+            if let Some(cb) = self.callbacks.packet.clone() {
+                for (plaintext, packet) in queued {
+                    let cb2 = cb.clone();
+                    std::thread::spawn(move || {
+                        cb2(&plaintext, &packet);
+                    });
+                }
             }
         }
     }
@@ -3254,7 +3433,10 @@ impl Link {
     
     /// Tear down the link
     pub fn teardown(&mut self) {
-        crate::log(&format!("LINK teardown link={} state={}", crate::hexrep(&self.link_id, false), self.state), crate::LOG_NOTICE, false, false);
+        crate::log(format!("LINK teardown link={} state={}", crate::hexrep(&self.link_id, false), self.state), crate::LOG_NOTICE, false, false);
+        if let Some(ref ch) = self.channel {
+            ch.shutdown();
+        }
         if self.state != STATE_CLOSED && self.state != STATE_PENDING {
             // Send teardown packet so the remote knows the link is closed.
             // Encrypt the link_id payload NOW (before unregister_runtime_link removes us
@@ -3333,7 +3515,7 @@ impl Link {
         if let Some(plaintext) = advertisement_packet.plaintext.as_ref() {
             if let Ok(advertisement) = crate::resource::ResourceAdvertisement::unpack(plaintext) {
                 if self.has_incoming_resource_hash(&advertisement.h) {
-                    crate::log(&format!(
+                    crate::log(format!(
                         "Ignoring advertisement for resource {} already being received on link {}",
                         crate::hexrep(&advertisement.h, false), crate::hexrep(&self.link_id, false)
                     ), crate::LOG_DEBUG, false, false);
@@ -3410,7 +3592,7 @@ impl Link {
             let closed_link = Arc::new(Mutex::new(self.clone()));
             for request in pending_requests {
                 crate::log(
-                    &format!(
+                    format!(
                         "[REQ] request {} failed: link {} closed before it concluded",
                         crate::hexrep(&request.request_id, false),
                         crate::hexrep(&self.link_id, false),
@@ -3474,9 +3656,7 @@ impl Link {
                     self.handle_data_packet(packet)?;
                 }
                 PROOF => {
-                    if let Err(err) = self.handle_proof_packet(packet) {
-						return Err(err);
-					}
+                    self.handle_proof_packet(packet)?;
                 }
                 _ => {}
             }
@@ -3491,7 +3671,7 @@ impl Link {
         // Resource parts at DEBUG: one NOTICE line per part is thousands per
         // photo, and Android's log pruning then dropped the lines that said
         // why a transfer stalled (2026-09-30). The rest stay at NOTICE.
-        crate::log(&format!("[HDR] context=0x{:02x} data_len={} link={}",
+        crate::log(format!("[HDR] context=0x{:02x} data_len={} link={}",
             packet.context, packet.data.len(),
             crate::hexrep(&self.link_id, false)),
             if packet.context == crate::packet::RESOURCE { crate::LOG_DEBUG } else { crate::LOG_NOTICE }, false, false);
@@ -3550,7 +3730,7 @@ impl Link {
                                 guard.prepare_request_next_data()
                             }
                             Err(e) => {
-                                crate::log(&format!("Resource lock poisoned in deferred REQ: {}", e), crate::LOG_ERROR, false, false);
+                                crate::log(format!("Resource lock poisoned in deferred REQ: {}", e), crate::LOG_ERROR, false, false);
                                 None
                             }
                         };
@@ -3577,7 +3757,7 @@ impl Link {
                                     }
                                 }
                                 Err(e) => {
-                                    crate::log(&format!("Deferred REQ send failed: {}", e), crate::LOG_ERROR, false, false);
+                                    crate::log(format!("Deferred REQ send failed: {}", e), crate::LOG_ERROR, false, false);
                                     if let Ok(mut guard) = r.lock() {
                                         guard.cancel();
                                     }
@@ -3594,7 +3774,7 @@ impl Link {
             let plaintext = match self.decrypt(&packet.data) {
                 Ok(plaintext) => plaintext,
                 Err(e) => {
-                    crate::log(&format!("[RESP-RES] RESOURCE_ADV decrypt failed: {}", e), crate::LOG_NOTICE, false, false);
+                    crate::log(format!("[RESP-RES] RESOURCE_ADV decrypt failed: {}", e), crate::LOG_NOTICE, false, false);
                     return Ok(());
                 }
             };
@@ -3606,7 +3786,7 @@ impl Link {
             let advertisement = match crate::resource::ResourceAdvertisement::unpack(&plaintext) {
                 Ok(advertisement) => advertisement,
                 Err(e) => {
-                    crate::log(&format!("Invalid resource advertisement on link {}: {}", crate::hexrep(&self.link_id, false), e), crate::LOG_DEBUG, false, false);
+                    crate::log(format!("Invalid resource advertisement on link {}: {}", crate::hexrep(&self.link_id, false), e), crate::LOG_DEBUG, false, false);
                     self.teardown();
                     return Ok(());
                 }
@@ -3616,7 +3796,7 @@ impl Link {
 
             let is_req = crate::resource::ResourceAdvertisement::is_request(&advertisement_packet);
             let is_resp = crate::resource::ResourceAdvertisement::is_response(&advertisement_packet);
-            crate::log(&format!("[RESP-RES] RESOURCE_ADV is_request={} is_response={}",
+            crate::log(format!("[RESP-RES] RESOURCE_ADV is_request={} is_response={}",
                 is_req, is_resp), crate::LOG_NOTICE, false, false);
 
             if is_req {
@@ -3628,7 +3808,7 @@ impl Link {
                     .map(|d| (!d.request_handlers.is_empty(), d.max_request_size))
                     .unwrap_or((false, None));
                 if !has_request_handlers {
-                    crate::log(&format!(
+                    crate::log(format!(
                         "Ignoring request resource on link {}: the destination has no request handlers",
                         crate::hexrep(&self.link_id, false)
                     ), crate::LOG_DEBUG, false, false);
@@ -3641,7 +3821,7 @@ impl Link {
                 if let Some(max) = max_request_size {
                     if request_size > max {
                         Resource::reject(&advertisement_packet);
-                        crate::log(&format!("Rejected request with excessive size {} B on link {}", request_size, crate::hexrep(&self.link_id, false)), crate::LOG_DEBUG, false, false);
+                        crate::log(format!("Rejected request with excessive size {} B on link {}", request_size, crate::hexrep(&self.link_id, false)), crate::LOG_DEBUG, false, false);
                         return Ok(());
                     }
                 }
@@ -3660,7 +3840,7 @@ impl Link {
                             (res.data.clone(), res.status, res.request_id.clone())
                         };
                         if status != crate::resource::ResourceStatus::Complete {
-                            crate::log(&format!(
+                            crate::log(format!(
                                 "[REQ-RES] incoming request resource failed status={:?}", status
                             ), crate::LOG_DEBUG, false, false);
                             return;
@@ -3691,7 +3871,7 @@ impl Link {
 
             if is_resp {
                 let request_id_opt = crate::resource::ResourceAdvertisement::read_request_id(&advertisement_packet);
-                crate::log(&format!(
+                crate::log(format!(
                     "[RESP-RES] incoming response resource, request_id={}",
                     request_id_opt.as_ref().map(|id| crate::hexrep(id, false)).unwrap_or_else(|| "None".to_string())
                 ), crate::LOG_NOTICE, false, false);
@@ -3737,7 +3917,7 @@ impl Link {
                 }).unwrap_or(false);
                 if let Some(request) = rejected {
                     Resource::reject(&advertisement_packet);
-                    crate::log(&format!("Rejected response with excessive size {} B on link {}", response_size, crate::hexrep(&self.link_id, false)), crate::LOG_DEBUG, false, false);
+                    crate::log(format!("Rejected response with excessive size {} B on link {}", response_size, crate::hexrep(&self.link_id, false)), crate::LOG_DEBUG, false, false);
                     request.fail(link_arc);
                     return Ok(());
                 }
@@ -3776,10 +3956,7 @@ impl Link {
                             } else {
                                 request.status = REQUEST_RECEIVING;
                                 request.progress = progress;
-                                match request.progress_callback.clone() {
-                                    Some(callback) => Some((callback, request.receipt(Arc::clone(&progress_link), None, None, None, None))),
-                                    None => None,
-                                }
+                                request.progress_callback.clone().map(|callback| (callback, request.receipt(Arc::clone(&progress_link), None, None, None, None)))
                             }
                         };
                         if cancel_resource {
@@ -3804,7 +3981,7 @@ impl Link {
                         // timer was stopped when the transfer began, so this is
                         // the only thing that can.
                         if status != crate::resource::ResourceStatus::Complete {
-                            crate::log(&format!("[RESP-RES] incoming response resource failed status={:?}", status), crate::LOG_NOTICE, false, false);
+                            crate::log(format!("[RESP-RES] incoming response resource failed status={:?}", status), crate::LOG_NOTICE, false, false);
                             let failed = res_request_id_opt.as_ref().and_then(|request_id| {
                                 let mut pending = pending_requests.lock().ok()?;
                                 let index = pending.iter().position(|p| &p.request_id == request_id)?;
@@ -3815,7 +3992,7 @@ impl Link {
                             }
                             return;
                         }
-                        crate::log(&format!(
+                        crate::log(format!(
                             "[RESP-RES] concluded, data_len={:?}, res_request_id={}",
                             data_opt.as_ref().map(|d| d.len()),
                             res_request_id_opt.as_ref().map(|id| crate::hexrep(id, false)).unwrap_or_else(|| "None".to_string())
@@ -3860,7 +4037,7 @@ impl Link {
                             Ok(p) => p,
                             Err(_) => return,
                         };
-                        crate::log(&format!(
+                        crate::log(format!(
                             "[RESP-RES] pending_requests count={}, looking for id={}",
                             pending.len(), crate::hexrep(&request_id, false)
                         ), crate::LOG_NOTICE, false, false);
@@ -3871,7 +4048,7 @@ impl Link {
                             drop(pending);
                             Link::response_received(request, Arc::clone(&link_arc), response_bytes, None);
                         } else {
-                            crate::log(&format!(
+                            crate::log(format!(
                                 "[RESP-RES] NO matching pending request for id={}",
                                 crate::hexrep(&request_id, false)
                             ), crate::LOG_NOTICE, false, false);
@@ -3892,7 +4069,7 @@ impl Link {
             // advertisement cost hours on the staging network: log the
             // decision once per advertisement.
             crate::log(
-                &format!(
+                format!(
                     "[RESP-RES] advertisement on link {}: strategy={} app_callback={} concluded_callback={}",
                     crate::hexrep(&self.link_id, false),
                     match self.resource_strategy { ACCEPT_NONE => "ACCEPT_NONE", ACCEPT_APP => "ACCEPT_APP", ACCEPT_ALL => "ACCEPT_ALL", _ => "?" },
@@ -3943,7 +4120,7 @@ impl Link {
                 Ok(pt) => pt,
                 Err(e) => {
                     // Never drop silently — see the decrypt log note below.
-                    crate::log(&format!(
+                    crate::log(format!(
                         "Decryption failed on link {} (LRRTT, {} bytes): {}",
                         crate::hexrep(&self.link_id, false), packet.data.len(), e
                     ), crate::LOG_ERROR, false, false);
@@ -4010,7 +4187,7 @@ impl Link {
                 // a 43-49s timeout per attempt. Diagnosing it meant manually
                 // correlating packet sizes across two machines' logs; this one
                 // line would have named the failing packet immediately.
-                crate::log(&format!(
+                crate::log(format!(
                     "Decryption failed on link {} (context=0x{:02x}, {} bytes): {}",
                     crate::hexrep(&self.link_id, false), packet.context,
                     packet.data.len(), e
@@ -4025,7 +4202,7 @@ impl Link {
             let max_request_size = self.destination.lock().ok().and_then(|d| d.max_request_size);
             if let Some(max) = max_request_size {
                 if plaintext.len() > max {
-                    crate::log(&format!("Ignored request with excessive size {} B on link {}", plaintext.len(), crate::hexrep(&self.link_id, false)), crate::LOG_DEBUG, false, false);
+                    crate::log(format!("Ignored request with excessive size {} B on link {}", plaintext.len(), crate::hexrep(&self.link_id, false)), crate::LOG_DEBUG, false, false);
                     return Ok(());
                 }
             }
@@ -4045,8 +4222,18 @@ impl Link {
         }
 
         if packet.context == crate::packet::LINKCLOSE {
-            crate::log(&format!("[LINK] LINKCLOSE received on link={}", crate::hexrep(&self.link_id, false)), crate::LOG_NOTICE, false, false);
+            crate::log(format!("[LINK] LINKCLOSE received on link={}", crate::hexrep(&self.link_id, false)), crate::LOG_NOTICE, false, false);
             self.teardown_packet(&plaintext);
+            return Ok(());
+        }
+        if packet.context == crate::packet::CHANNEL {
+            let _ = self.prove_packet(packet);
+            if let Some(ref ch) = self.channel {
+                ch.receive(&plaintext);
+            } else if let Some(handle) = get_runtime_link_handle(&self.link_id) {
+                let ch = self.get_channel_with_handle(handle);
+                ch.receive(&plaintext);
+            }
             return Ok(());
         }
 
@@ -4054,7 +4241,7 @@ impl Link {
 
         if packet.context == crate::packet::RESOURCE_REQ {
             let hash_len = identity::HASHLENGTH / 8;
-            if plaintext.len() >= 1 + hash_len {
+            if plaintext.len() > hash_len {
                 let offset = if plaintext[0] == crate::resource::Resource::HASHMAP_IS_EXHAUSTED {
                     1 + crate::resource::Resource::MAPHASH_LEN
                 } else {
@@ -4114,11 +4301,10 @@ impl Link {
                 if let Ok(mut resources) = self.incoming_resources.lock() {
                     for resource in resources.iter_mut() {
                         if let Ok(mut resource_guard) = resource.lock() {
-                            if resource_guard.hash == resource_hash {
-                                if resource_guard.hashmap_update_packet(&plaintext) {
+                            if resource_guard.hash == resource_hash
+                                && resource_guard.hashmap_update_packet(&plaintext) {
                                     needs_request_next = Some(resource.clone());
                                 }
-                            }
                         }
                     }
                 }
@@ -4140,7 +4326,7 @@ impl Link {
                                 guard.prepare_request_next_data()
                             }
                             Err(e) => {
-                                crate::log(&format!("Resource lock poisoned in deferred HMU REQ: {}", e), crate::LOG_ERROR, false, false);
+                                crate::log(format!("Resource lock poisoned in deferred HMU REQ: {}", e), crate::LOG_ERROR, false, false);
                                 None
                             }
                         };
@@ -4165,7 +4351,7 @@ impl Link {
                                     }
                                 }
                                 Err(e) => {
-                                    crate::log(&format!("Deferred HMU REQ send failed: {}", e), crate::LOG_ERROR, false, false);
+                                    crate::log(format!("Deferred HMU REQ send failed: {}", e), crate::LOG_ERROR, false, false);
                                     if let Ok(mut guard) = r.lock() {
                                         guard.cancel();
                                     }
@@ -4242,7 +4428,7 @@ impl Link {
             // Callback not yet wired (link_established hasn't fired).
             // Queue the packet so it can be replayed once the callback
             // is set via set_packet_callback.
-            crate::log(&format!("[LINK] queuing early packet ({} bytes) on link={}",
+            crate::log(format!("[LINK] queuing early packet ({} bytes) on link={}",
                 plaintext.len(), crate::hexrep(&self.link_id, false)),
                 crate::LOG_NOTICE, false, false);
             self.early_packets.push((plaintext.clone(), packet.clone()));
@@ -4279,7 +4465,7 @@ impl Link {
     }
 
     fn handle_request_packet(&mut self, request_id: Vec<u8>, plaintext: &[u8]) -> Result<(), String> {
-        crate::log(&format!("[REQ] handle_request_packet: request_id={} plaintext_len={}", crate::hexrep(&request_id, false), plaintext.len()), crate::LOG_NOTICE, false, false);
+        crate::log(format!("[REQ] handle_request_packet: request_id={} plaintext_len={}", crate::hexrep(&request_id, false), plaintext.len()), crate::LOG_NOTICE, false, false);
         // Python RNS wire format: msgpack array [timestamp_f64, path_hash_bytes, data_any]
         // The third element (data) can be ANY msgpack type (bytes, array, nil, etc.)
         // so we must use rmpv to parse the outer array generically.
@@ -4290,7 +4476,7 @@ impl Link {
                 return Ok(());
             }
             Err(e) => {
-                crate::log(&format!("[REQ] msgpack parse FAILED: {}", e), crate::LOG_ERROR, false, false);
+                crate::log(format!("[REQ] msgpack parse FAILED: {}", e), crate::LOG_ERROR, false, false);
                 return Ok(());
             }
         };
@@ -4331,14 +4517,14 @@ impl Link {
                 buf
             }
         };
-        crate::log(&format!("[REQ] path_hash={} request_data_len={} timestamp={}", crate::hexrep(&path_hash, false), request_data.len(), timestamp), crate::LOG_NOTICE, false, false);
+        crate::log(format!("[REQ] path_hash={} request_data_len={} timestamp={}", crate::hexrep(&path_hash, false), request_data.len(), timestamp), crate::LOG_NOTICE, false, false);
 
         let handler = {
             let dest = self.destination.lock().map_err(|_| "Destination lock poisoned")?;
             let h = dest.request_handlers.get(&path_hash).cloned();
             if h.is_none() {
                 let registered: Vec<String> = dest.request_handlers.keys().map(|k| crate::hexrep(k, false)).collect();
-                crate::log(&format!("[REQ] NO handler for path_hash={}, registered={:?}", crate::hexrep(&path_hash, false), registered), crate::LOG_ERROR, false, false);
+                crate::log(format!("[REQ] NO handler for path_hash={}, registered={:?}", crate::hexrep(&path_hash, false), registered), crate::LOG_ERROR, false, false);
             }
             h
         };
@@ -4364,7 +4550,7 @@ impl Link {
                 .and_then(|identity| identity.hash.as_ref().map(|hash| crate::hexrep(hash, false)))
                 .unwrap_or_else(|| "none".to_string());
             crate::log(
-                &format!(
+                format!(
                     "[REQ] resolved path='{}' request_id={} link_id={} remote_identity={}",
                     handler.path,
                     crate::hexrep(&request_id, false),
@@ -4397,7 +4583,7 @@ impl Link {
                 // Python RNS (RNS/Link.py:handle_request) silently logs and
                 // returns when a request is not allowed — it does NOT send a
                 // response packet. Mirror that: client times out cleanly.
-                crate::log(&format!("[REQ] request denied for path '{}' (not allowed) — no response sent (matches Python)", handler.path), crate::LOG_NOTICE, false, false);
+                crate::log(format!("[REQ] request denied for path '{}' (not allowed) — no response sent (matches Python)", handler.path), crate::LOG_NOTICE, false, false);
                 return Ok(());
             } else if let Some(proven) = handler.proven_callback {
                 // A proven handler, on its own thread for the same reason as
@@ -4422,14 +4608,14 @@ impl Link {
                     let request = crate::hexrep(&request_id_c, false);
                     match answer {
                         crate::destination::ProvenAnswer::None => {
-                            crate::log(&format!("[REQ] callback completed path='{}' request_id={} — no response", handler_path, request), crate::LOG_NOTICE, false, false);
+                            crate::log(format!("[REQ] callback completed path='{}' request_id={} — no response", handler_path, request), crate::LOG_NOTICE, false, false);
                         }
                         crate::destination::ProvenAnswer::Plain(response) => {
-                            crate::log(&format!("[REQ] callback completed path='{}' request_id={} response_len={}", handler_path, request, response.len()), crate::LOG_NOTICE, false, false);
+                            crate::log(format!("[REQ] callback completed path='{}' request_id={} response_len={}", handler_path, request, response.len()), crate::LOG_NOTICE, false, false);
                             link_handle.send_response(request_id_c, response);
                         }
                         crate::destination::ProvenAnswer::Proven { data, concluded } => {
-                            crate::log(&format!("[REQ] callback completed path='{}' request_id={} response_len={} (proven)", handler_path, request, data.len()), crate::LOG_NOTICE, false, false);
+                            crate::log(format!("[REQ] callback completed path='{}' request_id={} response_len={} (proven)", handler_path, request, data.len()), crate::LOG_NOTICE, false, false);
                             link_handle.send_proven_response(request_id_c, data, auto_compress, concluded);
                         }
                     }
@@ -4465,7 +4651,7 @@ impl Link {
                         timestamp,
                     );
                     crate::log(
-                        &format!(
+                        format!(
                             "[REQ] callback completed path='{}' request_id={} response_len={}",
                             handler_path,
                             crate::hexrep(&request_id_c, false),
@@ -4503,7 +4689,7 @@ impl Link {
         // then append the raw response bytes directly (they are already valid msgpack).
         let attached_interface = self.attached_interface.clone().unwrap_or_else(|| "<none>".to_string());
         crate::log(
-            &format!(
+            format!(
                 "[REQ] handler returned {} bytes, building response request_id={} link_id={} iface={}",
                 response.len(),
                 crate::hexrep(request_id, false),
@@ -4523,7 +4709,7 @@ impl Link {
         // the peer fails to decode ("failed to fill whole buffer").
         debug_assert!(!response.is_empty(), "send_request_response called with empty payload — callers must skip the send instead (matches Python RNS)");
         let response_data = pack_response(request_id, response)?;
-        crate::log(&format!("[REQ] response_data (msgpack) {} bytes: {:02x?}", response_data.len(), &response_data[..response_data.len().min(64)]), crate::LOG_NOTICE, false, false);
+        crate::log(format!("[REQ] response_data (msgpack) {} bytes: {:02x?}", response_data.len(), &response_data[..response_data.len().min(64)]), crate::LOG_NOTICE, false, false);
 
         // RNS/Link.py handle_request(): `if len(packed_response) <= self.mdu`
         // it is a single RESPONSE packet, otherwise the same bytes go as a
@@ -4537,7 +4723,7 @@ impl Link {
                 }
             };
             crate::log(
-                &format!(
+                format!(
                     "[REQ] sending response to {} as resource: {} bytes > link MDU {}",
                     crate::hexrep(request_id, false), response_data.len(), self.mdu,
                 ),
@@ -4553,7 +4739,7 @@ impl Link {
         let ciphertext = match self.encrypt(&response_data) {
             Ok(ct) => ct,
             Err(e) => {
-                crate::log(&format!("[REQ] encrypt FAILED: {}", e), crate::LOG_ERROR, false, false);
+                crate::log(format!("[REQ] encrypt FAILED: {}", e), crate::LOG_ERROR, false, false);
                 return Ok(());
             }
         };
@@ -4577,7 +4763,7 @@ impl Link {
 
         if !sent {
             crate::log(
-                &format!(
+                format!(
                     "[REQ] dispatch_outbound FAILED request_id={} link_id={} iface={} - response not sent!",
                     crate::hexrep(request_id, false),
                     crate::hexrep(&self.link_id, false),
@@ -4589,7 +4775,7 @@ impl Link {
             );
         } else {
             crate::log(
-                &format!(
+                format!(
                     "[REQ] response SENT request_id={} link_id={} iface={} wire_bytes={} ciphertext_bytes={}",
                     crate::hexrep(request_id, false),
                     crate::hexrep(&self.link_id, false),
@@ -4625,7 +4811,7 @@ impl Link {
         let response_data = match pack_response(request_id, response) {
             Ok(data) => data,
             Err(e) => {
-                crate::log(&format!("[REQ] could not pack the proven response to {}: {}", crate::hexrep(request_id, false), e), crate::LOG_ERROR, false, false);
+                crate::log(format!("[REQ] could not pack the proven response to {}: {}", crate::hexrep(request_id, false), e), crate::LOG_ERROR, false, false);
                 concluded(false);
                 return;
             }
@@ -4639,7 +4825,7 @@ impl Link {
             }
         };
         crate::log(
-            &format!(
+            format!(
                 "[REQ] sending proven response to {} as resource: {} bytes (link MDU {})",
                 crate::hexrep(request_id, false), response_data.len(), self.mdu,
             ),
@@ -4657,36 +4843,36 @@ impl Link {
         // Python RNS wire format: msgpack array [request_id_bytes, response_value]
         // The response_value can be any msgpack type (integer error code, list, bytes)
         // so we must NOT decode it as ByteBuf — use rmpv to read the outer array.
-        crate::log(&format!("[RESP] handle_response_packet: {} bytes plaintext", plaintext.len()), crate::LOG_NOTICE, false, false);
+        crate::log(format!("[RESP] handle_response_packet: {} bytes plaintext", plaintext.len()), crate::LOG_NOTICE, false, false);
         let outer = match rmpv_read_value(&mut std::io::Cursor::new(plaintext)) {
             Ok(v) => v,
             Err(e) => {
-                crate::log(&format!("[RESP] rmpv_read_value failed: {}", e), crate::LOG_NOTICE, false, false);
+                crate::log(format!("[RESP] rmpv_read_value failed: {}", e), crate::LOG_NOTICE, false, false);
                 return Ok(());
             }
         };
         let elements = match outer {
             rmpv::Value::Array(v) if v.len() >= 2 => v,
             ref other => {
-                crate::log(&format!("[RESP] outer value is not Array(>=2): {:?}", other), crate::LOG_NOTICE, false, false);
+                crate::log(format!("[RESP] outer value is not Array(>=2): {:?}", other), crate::LOG_NOTICE, false, false);
                 return Ok(());
             }
         };
         let request_id: Vec<u8> = match &elements[0] {
             rmpv::Value::Binary(b) => b.clone(),
             other => {
-                crate::log(&format!("[RESP] elements[0] is not Binary: {:?}", other), crate::LOG_NOTICE, false, false);
+                crate::log(format!("[RESP] elements[0] is not Binary: {:?}", other), crate::LOG_NOTICE, false, false);
                 return Ok(());
             }
         };
-        crate::log(&format!("[RESP] response request_id={}", crate::hexrep(&request_id, false)), crate::LOG_NOTICE, false, false);
+        crate::log(format!("[RESP] response request_id={}", crate::hexrep(&request_id, false)), crate::LOG_NOTICE, false, false);
         // Re-encode the response value as raw msgpack bytes so callers can decode it.
         let mut response_bytes: Vec<u8> = Vec::new();
         if rmpv_write_value(&mut response_bytes, &elements[1]).is_err() {
             return Ok(());
         }
         crate::log(
-            &format!(
+            format!(
                 "[RESP] response value {} bytes preview={:02x?}",
                 response_bytes.len(),
                 &response_bytes[..response_bytes.len().min(32)]
@@ -4701,9 +4887,9 @@ impl Link {
             .iter()
             .map(|request| crate::hexrep(&request.request_id, false))
             .collect();
-        crate::log(&format!("[RESP] pending_requests count={}, looking for id={} pending_ids={:?}", pending.len(), crate::hexrep(&request_id, false), pending_ids), crate::LOG_NOTICE, false, false);
+        crate::log(format!("[RESP] pending_requests count={}, looking for id={} pending_ids={:?}", pending.len(), crate::hexrep(&request_id, false), pending_ids), crate::LOG_NOTICE, false, false);
         if let Some(index) = pending.iter().position(|p| p.request_id == request_id) {
-            crate::log(&format!("[RESP] found pending request, spawning callback thread"), crate::LOG_NOTICE, false, false);
+            crate::log("[RESP] found pending request, spawning callback thread", crate::LOG_NOTICE, false, false);
             let mut request = pending.remove(index);
             drop(pending);
             // RNS/Link.py:1017: `transfer_size = len(umsgpack.packb(response_data))-2`,
@@ -4713,13 +4899,13 @@ impl Link {
             request.response_transfer_size = Some(request.response_transfer_size.unwrap_or(0) + transfer_size);
             let size_ok = request.max_response_size.map(|max| transfer_size <= max).unwrap_or(true);
             if !size_ok {
-                crate::log(&format!("Rejected response with excessive size {} B on link {}", transfer_size, crate::hexrep(&self.link_id, false)), crate::LOG_DEBUG, false, false);
+                crate::log(format!("Rejected response with excessive size {} B on link {}", transfer_size, crate::hexrep(&self.link_id, false)), crate::LOG_DEBUG, false, false);
                 request.fail(Arc::new(Mutex::new(self.clone())));
             } else {
                 Link::response_received(request, Arc::new(Mutex::new(self.clone())), response_bytes, None);
             }
         } else {
-            crate::log(&format!("[RESP] NO matching pending request found for id={} pending_ids={:?}", crate::hexrep(&request_id, false), pending_ids), crate::LOG_NOTICE, false, false);
+            crate::log(format!("[RESP] NO matching pending request found for id={} pending_ids={:?}", crate::hexrep(&request_id, false), pending_ids), crate::LOG_NOTICE, false, false);
         }
 
         Ok(())
@@ -4861,7 +5047,7 @@ impl Link {
         let link_handle = self.self_handle.clone().ok_or("Link has no actor handle; cannot send request as resource")?;
         let request_id = identity::truncated_hash(&packed_request);
         crate::log(
-            &format!(
+            format!(
                 "[REQ] sending request {} as resource: {} bytes > link MDU {}",
                 crate::hexrep(&request_id, false), packed_request.len(), self.mdu,
             ),
@@ -4919,7 +5105,7 @@ impl Link {
 
         if let Some(request) = failed {
             crate::log(
-                &format!("[REQ] sending request {} as resource failed", crate::hexrep(request_id, false)),
+                format!("[REQ] sending request {} as resource failed", crate::hexrep(request_id, false)),
                 crate::LOG_NOTICE, false, false,
             );
             self.fail_request(request);
@@ -5019,8 +5205,7 @@ impl Link {
                             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                                 if let Ok(mut resource_guard) = target.lock() {
                                     resource_guard.validate_proof(&proof);
-                                } else {
-                                }
+                                } 
                             }));
                             let _ = result;
                         }
@@ -5095,7 +5280,7 @@ impl Link {
             crate::transport::Transport::mark_path_responsive(&dest.hash);
         }
 
-        crate::log(&format!("Link activated {} rtt={:.3}s keepalive={:.0}s attached_interface={:?}", crate::hexrep(&self.link_id, false), self.rtt.unwrap_or(0.0), self.keepalive, self.attached_interface), crate::LOG_NOTICE, false, false);
+        crate::log(format!("Link activated {} rtt={:.3}s keepalive={:.0}s attached_interface={:?}", crate::hexrep(&self.link_id, false), self.rtt.unwrap_or(0.0), self.keepalive, self.attached_interface), crate::LOG_NOTICE, false, false);
 
         if let Some(rtt) = self.rtt {
             let rtt_data = to_vec(&rtt).map_err(|e| format!("Failed to encode LRRTT payload: {}", e))?;
@@ -5130,7 +5315,7 @@ impl Link {
                 .unwrap_or(false);
             if !sent {
                 crate::log(
-                    &format!(
+                    format!(
                         "LRRTT for link {} could not be sent on {:?} — the peer will never activate this link",
                         crate::hexrep(&self.link_id, false), self.attached_interface,
                     ),
@@ -5180,9 +5365,45 @@ impl Link {
         packet.send().map_err(|e| format!("send_packet_with_receipt failed: {e}"))
     }
 
+    /// Return (or lazily create) the Channel for this Link using the given handle.
+    pub fn get_channel_with_handle(&mut self, handle: LinkHandle) -> crate::channel::Channel<LinkChannelOutlet> {
+        if let Some(ref ch) = self.channel {
+            return ch.clone();
+        }
+        let outlet = Arc::new(LinkChannelOutlet::with_metrics(
+            handle,
+            self.rtt.unwrap_or(0.5),
+            self.mdu,
+        ));
+        let ch = crate::channel::Channel::new(outlet);
+        self.channel = Some(ch.clone());
+        ch
+    }
+
+    /// Return (or lazily create) the Channel for this Link if registered in runtime links.
+    pub fn get_channel(&mut self) -> Option<crate::channel::Channel<LinkChannelOutlet>> {
+        if let Some(ref ch) = self.channel {
+            return Some(ch.clone());
+        }
+        let handle = get_runtime_link_handle(&self.link_id)?;
+        Some(self.get_channel_with_handle(handle))
+    }
+
+    /// Send an encrypted `Packet::CHANNEL` (0x0E) packet over this link.
+    pub fn send_channel_packet(&self, data: &[u8]) -> Result<(Option<Vec<u8>>, Option<crate::packet::PacketReceipt>), String> {
+        let mut packet = self.hand_packed_context_packet(data, crate::packet::CHANNEL, true)?;
+        let hash = packet.packet_hash.clone();
+        let receipt = packet.send().map_err(|e| format!("send_channel_packet failed: {e}"))?;
+        Ok((hash, receipt))
+    }
+
     /// The DATA packet `send_packet` puts on the link: encrypted with the
     /// link key and packed by hand, ready for `Packet::send`.
     fn hand_packed_data_packet(&self, data: &[u8], create_receipt: bool) -> Result<Packet, String> {
+        self.hand_packed_context_packet(data, crate::packet::DATA, create_receipt)
+    }
+
+    fn hand_packed_context_packet(&self, data: &[u8], context: u8, create_receipt: bool) -> Result<Packet, String> {
         if self.state != STATE_ACTIVE {
             return Err(format!("Link is not active (state={})", self.state));
         }
@@ -5204,7 +5425,7 @@ impl Link {
             Some(dest),
             vec![], // data unused — ciphertext injected manually below
             DATA,
-            crate::packet::DATA,
+            context,
             crate::transport::BROADCAST,
             crate::packet::HEADER_1,
             None,
@@ -5486,7 +5707,7 @@ mod tests {
     #[test]
     fn a_request_or_response_is_exactly_one_msgpack_value_or_refused() {
         let post: Vec<u8> = [0x9a, 0x5e, 0x1b, 0xed, 0x3d, 0x16, 0x82, 0xf2, 0x55, 0xf4, 0x11, 0xd2, 0x15, 0xc2, 0x23, 0x62]
-            .iter().copied().chain(std::iter::repeat(0x41).take(284)).collect();
+            .iter().copied().chain(std::iter::repeat_n(0x41, 284)).collect();
         assert!(pack_request(1.0, "/channel/publish", &post).is_err(), "bare bytes whose start decodes are refused");
         assert!(pack_request(1.0, "/channel/publish", &[0xc4, 0x05, 0x01]).is_err(), "bytes that are no value are refused");
 
@@ -6663,7 +6884,7 @@ mod tests {
         }));
         let adv = crate::resource::ResourceAdvertisement {
             t: 2000, d: 2000, n: 1, h: vec![1; 32], r: vec![2; 4], o: vec![3; 32], i: 1, l: 1, q: None,
-            f: 0, m: vec![0; crate::resource::Resource::MAPHASH_LEN], e: false, c: false, s: false, u: false, p: false, x: false,
+            f: 0, m: vec![0; crate::resource::Resource::MAPHASH_LEN], e: false, c: false, s: false, u: false, p: false, x: false, a: false,
             link: None,
         };
         let packet = link_packet(&link, crate::packet::RESOURCE_ADV, &adv.pack(0).unwrap());
@@ -6693,7 +6914,7 @@ mod tests {
             h: vec![hash_byte; 32], r: vec![2; 4], o: vec![hash_byte; 32],
             i: 0, l: 1, q: request_id, f: flags,
             m: vec![0; crate::resource::Resource::MAPHASH_LEN],
-            e: false, c: false, s: false, u: false, p: false, x: false,
+            e: false, c: false, s: false, u: false, p: false, x: false, a: false,
             link: None,
         }.pack(0).expect("pack advertisement")
     }

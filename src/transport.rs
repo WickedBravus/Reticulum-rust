@@ -1257,7 +1257,7 @@ impl Transport {
             .and_then(|state| state.receipts.iter().find(|r| r.hash == receipt_hash).cloned());
         if found.is_none() {
             log(
-                &format!(
+                format!(
                     "{}: no tracked receipt {} (already concluded, or never tracked); callback not registered here",
                     purpose,
                     crate::hexrep(receipt_hash, false)
@@ -1306,7 +1306,7 @@ impl Transport {
         if let Some(writer) = crate::interface_writer::get(name) {
             let result = writer.enqueue(raw);
             crate::log(
-                &format!(
+                format!(
                     "[DISPATCH-DIAG] iface={} raw_len={} writer_enqueue={}",
                     name,
                     raw.len(),
@@ -1326,10 +1326,10 @@ impl Transport {
 
         if let Some(handler) = handler {
             let result = handler(raw);
-            crate::log(&format!("[DISPATCH-DIAG] iface={} raw_len={} result={}", name, raw.len(), result), crate::LOG_EXTREME, false, false);
+            crate::log(format!("[DISPATCH-DIAG] iface={} raw_len={} result={}", name, raw.len(), result), crate::LOG_EXTREME, false, false);
             result
         } else {
-            crate::log(&format!("[DISPATCH-DIAG] NO HANDLER for iface={} raw_len={}", name, raw.len()), crate::LOG_EXTREME, false, false);
+            crate::log(format!("[DISPATCH-DIAG] NO HANDLER for iface={} raw_len={}", name, raw.len()), crate::LOG_EXTREME, false, false);
             false
         }
     }
@@ -1340,7 +1340,7 @@ impl Transport {
     /// (flags + hops + destination_hash + context + ciphertext).
     pub fn send_raw_on_interface(interface_name: &str, raw: &[u8]) -> bool {
         crate::log(
-            &format!("send_raw_on_interface len={} iface={}", raw.len(), interface_name),
+            format!("send_raw_on_interface len={} iface={}", raw.len(), interface_name),
             crate::LOG_EXTREME,
             false,
             false,
@@ -1401,7 +1401,7 @@ impl Transport {
             .iter()
             .filter(|receipt| match proof_hash {
                 Some(hash) => receipt.hash.as_slice() == hash,
-                None => addressed.map_or(true, |address| receipt.truncated_hash.as_slice() == address),
+                None => addressed.is_none_or(|address| receipt.truncated_hash.as_slice() == address),
             })
             .filter(|receipt| Self::provable(receipt))
             .cloned()
@@ -1513,7 +1513,7 @@ impl Transport {
             if state.identity.is_none() {
                 let identity = Identity::new(true);
                 if let Err(err) = identity.to_file(&transport_identity_path) {
-                    log(&format!("Failed to persist transport identity: {}", err), LOG_ERROR, false, false);
+                    log(format!("Failed to persist transport identity: {}", err), LOG_ERROR, false, false);
                 }
                 state.identity = Some(identity);
             }
@@ -1611,7 +1611,7 @@ impl Transport {
                         state.path_table_dirty = false;
                         state.path_table_last_saved = now_ts;
                         log(
-                            &format!(
+                            format!(
                                 "Loaded {} cached path entries from disk: [{}]{}",
                                 loaded,
                                 loaded_dests.join(","),
@@ -1631,8 +1631,8 @@ impl Transport {
         if !is_connected_to_shared_instance {
             Transport::load_tunnel_table();
         }
-        let _ = thread::spawn(|| Transport::jobloop());
-        let _ = thread::spawn(|| Transport::count_traffic_loop());
+        let _ = thread::spawn(Transport::jobloop);
+        let _ = thread::spawn(Transport::count_traffic_loop);
 
         // Set up control destinations for path requests and tunnel synthesis
         let mut state = TRANSPORT.lock().unwrap();
@@ -1650,7 +1650,7 @@ impl Transport {
                 state.control_destinations.push(path_request_dest);
             }
             Err(e) => {
-                log(&format!("Failed to create path request destination: {}", e), LOG_ERROR, false, false);
+                log(format!("Failed to create path request destination: {}", e), LOG_ERROR, false, false);
             }
         }
         
@@ -1667,7 +1667,7 @@ impl Transport {
                 state.control_destinations.push(tunnel_synth_dest);
             }
             Err(e) => {
-                log(&format!("Failed to create tunnel synthesize destination: {}", e), LOG_ERROR, false, false);
+                log(format!("Failed to create tunnel synthesize destination: {}", e), LOG_ERROR, false, false);
             }
         }
         
@@ -1686,6 +1686,7 @@ impl Transport {
     ///     per interface), and
     ///   * every `refresh_interval` on every online interface, if
     ///     `Some(...)` is supplied.
+    ///
     /// Both are held to a minimum period per destination AND per interface
     /// since the last announce of that destination on that interface,
     /// whoever sent it: `refresh_interval`, or `AUTO_ANNOUNCE_HOLDOFF_SECS`
@@ -1773,7 +1774,7 @@ impl Transport {
                 continue;
             }
             if let Some((dest, raw)) = iface.next_own_announce(now_ts) {
-                crate::log(&format!("[ANNOUNCE-PACE] released own announce dest={} iface={} left={}",
+                crate::log(format!("[ANNOUNCE-PACE] released own announce dest={} iface={} left={}",
                     crate::hexrep(&dest, false), iface.name, iface.own_announce_queue.len()),
                     crate::LOG_DEBUG, false, false);
                 sent.push((dest, iface.name.clone()));
@@ -1870,7 +1871,7 @@ impl Transport {
             let public_key = match identity.get_public_key() {
                 Ok(pk) => pk,
                 Err(e) => {
-                    log(&format!("synthesize_tunnel: failed to get public key: {}", e), LOG_ERROR, false, false);
+                    log(format!("synthesize_tunnel: failed to get public key: {}", e), LOG_ERROR, false, false);
                     return;
                 }
             };
@@ -1910,7 +1911,7 @@ impl Transport {
         ) {
             Ok(d) => d,
             Err(e) => {
-                log(&format!("synthesize_tunnel: failed to create destination: {}", e), LOG_ERROR, false, false);
+                log(format!("synthesize_tunnel: failed to create destination: {}", e), LOG_ERROR, false, false);
                 return;
             }
         };
@@ -1930,7 +1931,7 @@ impl Transport {
         );
 
         if let Err(e) = packet.pack() {
-            log(&format!("synthesize_tunnel: failed to pack packet: {}", e), LOG_ERROR, false, false);
+            log(format!("synthesize_tunnel: failed to pack packet: {}", e), LOG_ERROR, false, false);
             return;
         }
 
@@ -1956,7 +1957,7 @@ impl Transport {
         }
 
         log(
-            &format!(
+            format!(
                 "synthesize_tunnel: sent={} interface={} tunnel_id={} data_len={}",
                 sent,
                 interface_name,
@@ -2057,7 +2058,7 @@ impl Transport {
             online
         };
         if online {
-            log(&format!("Interface {} registered online", name), LOG_NOTICE, false, false);
+            log(format!("Interface {} registered online", name), LOG_NOTICE, false, false);
             Self::notify_interface_up(&name);
         }
     }
@@ -2243,7 +2244,7 @@ impl Transport {
         // blocked by the public node's per-destination limiter, so their
         // direct paths vanished. PARITY-AUDIT-1.5.2.md B22.
         if transitioned_up {
-            log(&format!("Interface {} transitioned online", name), LOG_NOTICE, false, false);
+            log(format!("Interface {} transitioned online", name), LOG_NOTICE, false, false);
             {
                 let mut state = TRANSPORT.lock().unwrap();
                 state.up_edge_pending_interfaces.insert(name.to_string());
@@ -2252,7 +2253,7 @@ impl Transport {
             Self::notify_interface_up(name);
         }
         if transitioned_down {
-            log(&format!("Interface {} transitioned offline", name), LOG_NOTICE, false, false);
+            log(format!("Interface {} transitioned offline", name), LOG_NOTICE, false, false);
             Self::notify_interface_down(name);
         }
     }
@@ -2356,7 +2357,7 @@ impl Transport {
         let mut state = TRANSPORT.lock().unwrap();
         state.drop_announces = enabled;
         crate::log(
-            &format!("Transport: drop_announces set to {}", enabled),
+            format!("Transport: drop_announces set to {}", enabled),
             crate::LOG_NOTICE, false, false,
         );
     }
@@ -2413,7 +2414,7 @@ impl Transport {
         let discovery = match InterfaceDiscovery::new(required, None) {
             Ok(discovery) => Arc::new(discovery),
             Err(e) => {
-                log(&format!("Could not start interface discovery: {}", e), LOG_ERROR, false, false);
+                log(format!("Could not start interface discovery: {}", e), LOG_ERROR, false, false);
                 return;
             }
         };
@@ -2424,7 +2425,7 @@ impl Transport {
                 .name("interface_discovered".to_string())
                 .spawn(move || discovery.interface_discovered(info));
             if let Err(e) = spawned {
-                log(&format!("Could not process a discovered interface: {}", e), LOG_ERROR, false, false);
+                log(format!("Could not process a discovered interface: {}", e), LOG_ERROR, false, false);
             }
         })));
         {
@@ -2439,7 +2440,7 @@ impl Transport {
             .name("connect_discovered".to_string())
             .spawn(move || discovery.connect_discovered());
         if let Err(e) = spawned {
-            log(&format!("Could not reconnect discovered interfaces: {}", e), LOG_ERROR, false, false);
+            log(format!("Could not reconnect discovered interfaces: {}", e), LOG_ERROR, false, false);
         }
     }
 
@@ -2473,13 +2474,32 @@ impl Transport {
     pub fn has_interface_endpoint(address: &str, port: Option<u16>) -> bool {
         let state = TRANSPORT.lock().unwrap();
         state.interfaces.iter().any(|iface| {
-            iface.address.as_deref() == Some(address) && port.map_or(true, |port| iface.port == Some(port))
+            iface.address.as_deref() == Some(address) && port.is_none_or(|port| iface.port == Some(port))
         })
     }
 
     pub fn interface_registered(name: &str) -> bool {
         let state = TRANSPORT.lock().unwrap();
         state.interfaces.iter().chain(state.local_client_interfaces.iter()).any(|iface| iface.name == name)
+    }
+
+    /// Zero-allocation check for whether an identity hash is currently blackholed.
+    /// Return the local transport identity hash, if initialized.
+    pub fn transport_identity_hash() -> Option<Vec<u8>> {
+        TRANSPORT.lock().ok().and_then(|st| st.identity.as_ref().and_then(|id| id.hash.clone()))
+    }
+
+    pub fn is_blackholed(identity_hash: &[u8]) -> bool {
+        let state = TRANSPORT.lock().unwrap();
+        if let Some(entry) = state.blackholed_identities.get(identity_hash) {
+            if let Some(until) = entry.until {
+                if now() > until {
+                    return false;
+                }
+            }
+            return true;
+        }
+        false
     }
 
     pub fn blackholed_identity_hashes() -> HashSet<Vec<u8>> {
@@ -2715,7 +2735,7 @@ impl Transport {
             }
         }
         crate::log(
-            &format!("Protocol violation on {}: {}", interface_name, reason),
+            format!("Protocol violation on {}: {}", interface_name, reason),
             crate::LOG_DEBUG,
             false,
             false,
@@ -2970,6 +2990,7 @@ impl Transport {
     /// - 32 bytes (`PR_LEGACY_LENGTH`): `dst(16) || tag(16)`
     /// - 48 bytes (`PR_LENGTH`): `dst(16) || transport_id(16) || tag(16)`
     /// - 64 bytes (`PR_STAMPED_LENGTH`): `dst(16) || transport_id(16) || tag(16) || 0xC1 || flags || stamp(14)`
+    ///
     /// Also tolerates legacy variable-length tags (`17..32` or `33..47`) when stamps are not enforced.
     pub fn parse_path_request(
         data: &[u8],
@@ -3146,7 +3167,7 @@ impl Transport {
         };
         if !is_new {
             crate::log(
-                &format!(
+                format!(
                     "Ignoring duplicate path request for {}",
                     crate::hexrep(destination_hash, true)
                 ),
@@ -3249,7 +3270,7 @@ impl Transport {
                 #[cfg(test)]
                 run_path_response_clone_hook();
                 log(
-                    &format!(
+                    format!(
                         "[PR-SELF] responding with announce for {} (own destination)",
                         crate::hexrep(&destination_hash, true)
                     ),
@@ -3294,7 +3315,7 @@ impl Transport {
             if let Some(req_id) = &requestor_transport_id {
                 if req_id == &next_hop {
                     log(
-                        &format!(
+                        format!(
                             "Not answering path request for {}{}, since next hop is the requestor",
                             crate::hexrep(&destination_hash, true),
                             interface_str
@@ -3329,7 +3350,7 @@ impl Transport {
                 Some(pkt) => pkt,
                 None => {
                     log(
-                        &format!(
+                        format!(
                             "Could not retrieve announce packet from cache while answering path request for {}",
                             crate::hexrep(&destination_hash, true)
                         ),
@@ -3342,7 +3363,7 @@ impl Transport {
             };
 
             log(
-                &format!(
+                format!(
                     "Answering path request for {}{}, path is known",
                     crate::hexrep(&destination_hash, true),
                     interface_str
@@ -3374,7 +3395,7 @@ impl Transport {
 
                 if is_next_hop_local_client {
                     log(
-                        &format!(
+                        format!(
                             "Path request destination {} is on a local client interface, rebroadcasting immediately",
                             crate::hexrep(&destination_hash, true)
                         ),
@@ -3486,7 +3507,7 @@ impl Transport {
             let interface_list: Vec<String> = state.interfaces.iter().map(|i| i.name.clone()).collect();
             drop(state);
             log(
-                &format!(
+                format!(
                     "Forwarding path request from local client for {}{} to all other interfaces",
                     crate::hexrep(&destination_hash, true),
                     interface_str
@@ -3513,7 +3534,7 @@ impl Transport {
         if should_search_for_unknown {
             if state.discovery_path_requests.contains_key(&destination_hash) {
                 log(
-                    &format!(
+                    format!(
                         "There is already a waiting path request for {} on behalf of path request{}",
                         crate::hexrep(&destination_hash, true),
                         interface_str
@@ -3526,7 +3547,7 @@ impl Transport {
             }
 
             log(
-                &format!(
+                format!(
                     "Attempting to discover unknown path to {} on behalf of path request{}",
                     crate::hexrep(&destination_hash, true),
                     interface_str
@@ -3570,7 +3591,7 @@ impl Transport {
             let local_clients: Vec<String> = state.local_client_interfaces.iter().map(|i| i.name.clone()).collect();
             drop(state);
             log(
-                &format!(
+                format!(
                     "Forwarding path request for {}{} to local clients",
                     crate::hexrep(&destination_hash, true),
                     interface_str
@@ -3602,7 +3623,7 @@ impl Transport {
         // `unknown_path_request_tests` keeps it from coming back.
         drop(state);
         log(
-            &format!(
+            format!(
                 "Ignoring path request for {}{}, no path known",
                 crate::hexrep(&destination_hash, true),
                 interface_str
@@ -3634,7 +3655,7 @@ impl Transport {
             + crate::identity::SIGLENGTH / 8;
         
         if data.len() != expected_length {
-            log(&format!("Invalid tunnel synthesis packet size"), LOG_DEBUG, false, false);
+            log("Invalid tunnel synthesis packet size", LOG_DEBUG, false, false);
             return;
         }
 
@@ -3669,25 +3690,19 @@ impl Transport {
         
         if let Some(tunnel_entry) = state.tunnels.get_mut(&tunnel_id) {
             // Tunnel exists, restore it
-            log(&format!("Tunnel endpoint restored"), LOG_DEBUG, false, false);
+            log("Tunnel endpoint restored", LOG_DEBUG, false, false);
             // A peer synthesizes its tunnel on every heartbeat as well as on
             // reconnect; only a change of interface is a reappearance worth
             // a NOTICE line.
             let interface_changed = !matches!(tunnel_entry.get(IDX_TT_IF), Some(TunnelEntryValue::Interface(Some(prev))) if prev == &interface);
             
             // Update interface and expiry
-            match tunnel_entry.get_mut(IDX_TT_IF) {
-                Some(TunnelEntryValue::Interface(intf)) => {
-                    *intf = Some(interface.clone());
-                }
-                _ => {}
+            if let Some(TunnelEntryValue::Interface(intf)) = tunnel_entry.get_mut(IDX_TT_IF) {
+                *intf = Some(interface.clone());
             }
             
-            match tunnel_entry.get_mut(IDX_TT_EXPIRES) {
-                Some(TunnelEntryValue::Expires(exp)) => {
-                    *exp = expires;
-                }
-                _ => {}
+            if let Some(TunnelEntryValue::Expires(exp)) = tunnel_entry.get_mut(IDX_TT_EXPIRES) {
+                *exp = expires;
             }
             let recorded: Vec<(Vec<u8>, Vec<PathEntryValue>)> = match tunnel_entry.get(IDX_TT_PATHS) {
                 Some(TunnelEntryValue::Paths(paths)) => paths.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
@@ -3703,13 +3718,14 @@ impl Transport {
             }
         } else {
             // Create new tunnel entry
-            log(&format!("Tunnel endpoint established"), LOG_DEBUG, false, false);
+            log("Tunnel endpoint established", LOG_DEBUG, false, false);
             
-            let mut tunnel_entry = Vec::new();
-            tunnel_entry.push(TunnelEntryValue::TunnelId(tunnel_id.clone()));
-            tunnel_entry.push(TunnelEntryValue::Interface(Some(interface)));
-            tunnel_entry.push(TunnelEntryValue::Paths(HashMap::new()));
-            tunnel_entry.push(TunnelEntryValue::Expires(expires));
+            let tunnel_entry = vec![
+                TunnelEntryValue::TunnelId(tunnel_id.clone()),
+                TunnelEntryValue::Interface(Some(interface)),
+                TunnelEntryValue::Paths(HashMap::new()),
+                TunnelEntryValue::Expires(expires),
+            ];
             
             state.tunnels.insert(tunnel_id, tunnel_entry);
         }
@@ -3792,7 +3808,7 @@ impl Transport {
             };
             if current_time > path_expires {
                 log(
-                    &format!("Did not restore path to {} because it has expired", crate::hexrep(&destination_hash, true)),
+                    format!("Did not restore path to {} because it has expired", crate::hexrep(&destination_hash, true)),
                     LOG_DEBUG, false, false,
                 );
                 deprecated.push(destination_hash);
@@ -3805,14 +3821,14 @@ impl Transport {
             if let Some(best) = best_live_hops {
                 if hops > best {
                     log(
-                        &format!("Did not restore path to {} because a newer path with fewer hops exist", crate::hexrep(&destination_hash, true)),
+                        format!("Did not restore path to {} because a newer path with fewer hops exist", crate::hexrep(&destination_hash, true)),
                         LOG_DEBUG, false, false,
                     );
                     deprecated.push(destination_hash);
                     continue;
                 }
             }
-            let deque = state.path_table.entry(destination_hash.clone()).or_insert_with(VecDeque::new);
+            let deque = state.path_table.entry(destination_hash.clone()).or_default();
             admit_route(deque, PathEntry {
                 timestamp: current_time,
                 next_hop: next_hop.clone(),
@@ -3825,7 +3841,7 @@ impl Transport {
             state.path_table_dirty = true;
             restored += 1;
             log(
-                &format!(
+                format!(
                     "Restored path to {} is now {} hops away via {} on {}",
                     crate::hexrep(&destination_hash, true), hops, crate::hexrep(&next_hop, true), interface
                 ),
@@ -3834,7 +3850,7 @@ impl Transport {
         }
         if restored > 0 || !deprecated.is_empty() {
             log(
-                &format!("Tunnel {} on {}: restored {} path(s), dropped {}",
+                format!("Tunnel {} on {}: restored {} path(s), dropped {}",
                     if reappeared { "reappeared" } else { "refreshed" }, interface, restored, deprecated.len()),
                 if reappeared { LOG_NOTICE } else { LOG_DEBUG }, false, false,
             );
@@ -3895,7 +3911,7 @@ impl Transport {
             tunnels += 1;
         }
         log(
-            &format!("Loaded {} tunnel(s) with {} path(s) from disk", tunnels, paths_loaded),
+            format!("Loaded {} tunnel(s) with {} path(s) from disk", tunnels, paths_loaded),
             LOG_NOTICE, false, false,
         );
     }
@@ -3956,7 +3972,7 @@ impl Transport {
         let at_size = state.announce_table.len();
         let ifaces_count = state.interfaces.len();
         if at_size > 0 {
-            crate::log(&format!("[JOBS-DIAG] announce_table={} interfaces={}", at_size, ifaces_count), crate::LOG_EXTREME, false, false);
+            crate::log(format!("[JOBS-DIAG] announce_table={} interfaces={}", at_size, ifaces_count), crate::LOG_EXTREME, false, false);
         }
 
         let mut outgoing: Vec<Packet> = Vec::new();
@@ -4012,7 +4028,7 @@ impl Transport {
                     }
                 }
                 log(
-                    &format!(
+                    format!(
                         "Receipt list over MAX_RECEIPTS ({}): {} oldest dropped ({} culled while still SENT; the rest had timed out and can no longer be proved late)",
                         MAX_RECEIPTS, excess, culled
                     ),
@@ -4052,9 +4068,7 @@ impl Transport {
                     _ => 0.0,
                 };
 
-                if local_rebroadcasts >= LOCAL_REBROADCASTS_MAX {
-                    completed_announces.push(destination_hash.clone());
-                } else if retries > PATHFINDER_R {
+                if local_rebroadcasts >= LOCAL_REBROADCASTS_MAX || retries > PATHFINDER_R {
                     completed_announces.push(destination_hash.clone());
                 } else if now() > retransmit_timeout {
                     let mut packet = None;
@@ -4378,7 +4392,7 @@ impl Transport {
 
                 for hash in missing {
                     log(
-                        &format!("Published-destination refresh: hash {} not registered — skipping", crate::hexrep(&hash, true)),
+                        format!("Published-destination refresh: hash {} not registered — skipping", crate::hexrep(&hash, true)),
                         LOG_DEBUG, false, false,
                     );
                 }
@@ -4400,7 +4414,7 @@ impl Transport {
                         Ok(None) => {}
                         Err(e) => {
                             log(
-                                &format!("Published-destination refresh: announce build failed for {}: {}", crate::hexrep(&hash, true), e),
+                                format!("Published-destination refresh: announce build failed for {}: {}", crate::hexrep(&hash, true), e),
                                 LOG_WARNING, false, false,
                             );
                         }
@@ -4504,14 +4518,11 @@ impl Transport {
                     Some(ReverseEntryValue::OutboundInterface(name)) => name.clone(),
                     _ => None,
                 };
-                if now() > timestamp + REVERSE_TIMEOUT {
+                if now() > timestamp + REVERSE_TIMEOUT
+                    || !rcvd.as_ref().is_some_and(|n| interface_names.contains(n))
+                    || !outb.as_ref().is_some_and(|n| interface_names.contains(n))
+                {
                     stale_reverse_entries.push(hash.clone());
-                } else {
-                    if rcvd.as_ref().map(|n| interface_names.contains(n)).unwrap_or(false) == false {
-                        stale_reverse_entries.push(hash.clone());
-                    } else if outb.as_ref().map(|n| interface_names.contains(n)).unwrap_or(false) == false {
-                        stale_reverse_entries.push(hash.clone());
-                    }
                 }
             }
 
@@ -4540,11 +4551,10 @@ impl Transport {
                 };
 
                 if validated {
-                    if now() > timestamp + LINK_TIMEOUT {
-                        stale_links.push(link_id.clone());
-                    } else if nh_if.as_ref().map(|n| interface_names.contains(n)).unwrap_or(false) == false {
-                        stale_links.push(link_id.clone());
-                    } else if rcvd_if.as_ref().map(|n| interface_names.contains(n)).unwrap_or(false) == false {
+                    if now() > timestamp + LINK_TIMEOUT
+                        || !nh_if.as_ref().is_some_and(|n| interface_names.contains(n))
+                        || !rcvd_if.as_ref().is_some_and(|n| interface_names.contains(n))
+                    {
                         stale_links.push(link_id.clone());
                     }
                 } else if now() > proof_tmo {
@@ -4572,30 +4582,12 @@ impl Transport {
                             &state.path_table, &state.interfaces, &dest_hash, now(),
                         ).map(|(_, e)| e.hops).unwrap_or(0);
 
-                        // If path has been invalidated, try to rediscover it
-                        if !has_path {
+                        // If path has been invalidated or link request was from local client, try to rediscover
+                        if !has_path || (!path_request_throttle && lr_taken_hops == 0) {
                             path_request_conditions = true;
                         }
-                        // If link request was from local client, try to rediscover
-                        else if !path_request_throttle && lr_taken_hops == 0 {
-                            path_request_conditions = true;
-                        }
-                        // If destination was previously 1 hop away (likely roamed)
-                        else if !path_request_throttle && hops_to_dest == 1 {
-                            path_request_conditions = true;
-                            blocked_if_name = rcvd_if.clone();
-                            if state.transport_enabled {
-                                if let Some(name) = &rcvd_if {
-                                    if let Some(mode) = interface_modes.get(name) {
-                                        if *mode != InterfaceStub::MODE_BOUNDARY {
-                                            should_mark_unresponsive = true;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        // If link initiator is 1 hop away (topology changed)
-                        else if !path_request_throttle && lr_taken_hops == 1 {
+                        // If destination was previously 1 hop away (likely roamed) or link initiator is 1 hop away
+                        else if !path_request_throttle && (hops_to_dest == 1 || lr_taken_hops == 1) {
                             path_request_conditions = true;
                             blocked_if_name = rcvd_if.clone();
                             if state.transport_enabled {
@@ -4941,7 +4933,7 @@ impl Transport {
         // DIAG: trace outgoing
         if !outgoing.is_empty() {
             for p in &outgoing {
-                crate::log(&format!("[JOBS-DIAG] outgoing ptype={} dest={} raw_len={} attached={:?}",
+                crate::log(format!("[JOBS-DIAG] outgoing ptype={} dest={} raw_len={} attached={:?}",
                     p.packet_type, p.destination_hash.as_ref().map(|h| crate::hexrep(h, false)).unwrap_or_default(),
                     p.raw.len(), p.attached_interface), crate::LOG_EXTREME, false, false);
             }
@@ -4960,11 +4952,11 @@ impl Transport {
         if let Some((hash, iface, mut packet)) = published_announce_packet {
             match packet.send() {
                 Ok(_) => log(
-                    &format!("Published-destination refresh: announced {} on {}", crate::hexrep(&hash, true), iface),
+                    format!("Published-destination refresh: announced {} on {}", crate::hexrep(&hash, true), iface),
                     LOG_NOTICE, false, false,
                 ),
                 Err(e) => log(
-                    &format!("Published-destination refresh: announce send failed for {} on {}: {}", crate::hexrep(&hash, true), iface, e),
+                    format!("Published-destination refresh: announce send failed for {} on {}: {}", crate::hexrep(&hash, true), iface, e),
                     LOG_WARNING, false, false,
                 ),
             }
@@ -5023,7 +5015,7 @@ impl Transport {
     }
 
     pub fn outbound(packet: &mut Packet) -> bool {
-        crate::log(&format!("[OUTBOUND-ENTER] ptype={} dest={} attached={:?}",
+        crate::log(format!("[OUTBOUND-ENTER] ptype={} dest={} attached={:?}",
             packet.packet_type,
             packet.destination_hash.as_ref().map(|h| crate::hexrep(h, false)).unwrap_or_default(),
             packet.attached_interface),
@@ -5111,7 +5103,7 @@ impl Transport {
                 } else {
                     crate::LOG_VERBOSE
                 };
-                crate::log(&format!("[OUTBOUND] ptype={} dest={} hops={} iface={:?} iface_exists={}",
+                crate::log(format!("[OUTBOUND] ptype={} dest={} hops={} iface={:?} iface_exists={}",
                     packet.packet_type, dest_hash.iter().map(|b| format!("{:02x}", b)).collect::<String>(),
                     hops, outbound_interface_name, outbound_interface_exists), outbound_log_level, false, false);
                 if !outbound_interface_exists {
@@ -5123,7 +5115,7 @@ impl Transport {
                         .map(|iface| iface.name.clone())
                         .collect();
                     crate::log(
-                        &format!(
+                        format!(
                             "[OUTBOUND] missing interface for path dest={} next_hop={} expected_iface={:?} live_ifaces={:?} local_client_ifaces={:?}",
                             crate::hexrep(dest_hash, false),
                             next_hop,
@@ -5141,7 +5133,7 @@ impl Transport {
                 if hops > 1 && packet.header_type == crate::packet::HEADER_1 {
                     let next_hop = &entry.next_hop;
                     if next_hop == dest_hash {
-                        crate::log(&format!("[OUTBOUND] hops>1 next_hop==dest: HEADER_1 direct, raw[0..4]={:02x?}",
+                        crate::log(format!("[OUTBOUND] hops>1 next_hop==dest: HEADER_1 direct, raw[0..4]={:02x?}",
                             &packet.raw[..packet.raw.len().min(4)]), crate::LOG_VERBOSE, false, false);
                         if outbound_interface_exists {
                             if let Some(iface_name) = outbound_interface_name.clone() {
@@ -5241,7 +5233,7 @@ impl Transport {
                 }
                 state = TRANSPORT.lock().unwrap();
                 crate::log(
-                    &format!(
+                    format!(
                         "[OUTBOUND] hedge: fired {} path_request(s) for stale paths to {}",
                         n_stale,
                         crate::hexrep(&dest_hash_for_log, false)
@@ -5258,7 +5250,7 @@ impl Transport {
                 } else {
                     crate::LOG_VERBOSE
                 };
-                crate::log(&format!("[OUTBOUND] no path entry for ptype={} dest={:?} dtype={:?}",
+                crate::log(format!("[OUTBOUND] no path entry for ptype={} dest={:?} dtype={:?}",
                     packet.packet_type,
                     packet.destination_hash.as_ref().map(|h| crate::hexrep(h, false)),
                     packet.destination_type), no_path_log_level, false, false);
@@ -5322,7 +5314,7 @@ impl Transport {
                     interface.out  // Regular packets only on outgoing interfaces
                 };
 
-                crate::log(&format!("[OUTBOUND-IFACE] ptype={} iface={} out={} should_send={}",
+                crate::log(format!("[OUTBOUND-IFACE] ptype={} iface={} out={} should_send={}",
                     packet.packet_type, interface.name, interface.out, should_send_on_interface),
                     crate::LOG_DEBUG, false, false);
 
@@ -5370,11 +5362,10 @@ impl Transport {
                     // announce_table retransmissions here causes a burst
                     // that triggers the client's TCPClientInterface ingress
                     // limiter.
-                    if packet.packet_type == ANNOUNCE && packet.attached_interface.is_none() {
-                        if local_client_names.contains(&interface.name) {
+                    if packet.packet_type == ANNOUNCE && packet.attached_interface.is_none()
+                        && local_client_names.contains(&interface.name) {
                             should_transmit = false;
                         }
-                    }
 
                     // RNS/Transport.py outbound(), `if packet.attached_interface
                     // == None`: which interfaces an untargeted announce may leave
@@ -5422,7 +5413,7 @@ impl Transport {
                         if let Some(ref dest) = packet.destination_hash {
                             if interface.admit_own_announce(dest, &packet.raw, outbound_time) == OwnAnnounce::Queued {
                                 queued_own_announces.push(interface.name.clone());
-                                crate::log(&format!("[ANNOUNCE-PACE] queued own announce dest={} iface={} ahead={}",
+                                crate::log(format!("[ANNOUNCE-PACE] queued own announce dest={} iface={} ahead={}",
                                     crate::hexrep(dest, false), interface.name, interface.own_announce_queue.len() - 1),
                                     crate::LOG_DEBUG, false, false);
                                 should_transmit = false;
@@ -5431,7 +5422,7 @@ impl Transport {
                     }
 
                     if should_transmit {
-                        crate::log(&format!("[OUTBOUND-BCAST] ptype={} iface={} raw_len={}",
+                        crate::log(format!("[OUTBOUND-BCAST] ptype={} iface={} raw_len={}",
                             packet.packet_type, interface.name, packet.raw.len()),
                             crate::LOG_DEBUG, false, false);
                         if packet.packet_hash.is_some() {
@@ -5444,7 +5435,7 @@ impl Transport {
                         mark_packet_sent(packet, outbound_time);
                         let _ = &sent;
                     } else {
-                        crate::log(&format!("[OUTBOUND-SKIP] ptype={} iface={}",
+                        crate::log(format!("[OUTBOUND-SKIP] ptype={} iface={}",
                             packet.packet_type, interface.name),
                             crate::LOG_DEBUG, false, false);
                     }
@@ -5515,7 +5506,7 @@ impl Transport {
             }
             if !iface_online {
                 if iface_name.contains("PostInterface") {
-                    crate::log(&format!("[OFFLINE-DROP] PostInterface is offline! online_flag={}", iface_online),
+                    crate::log(format!("[OFFLINE-DROP] PostInterface is offline! online_flag={}", iface_online),
                         crate::LOG_ERROR, false, false);
                 }
                 if should_warn_offline {
@@ -5554,7 +5545,7 @@ impl Transport {
 
         for name in &offline_drops {
             crate::log(
-                &format!(
+                format!(
                     "[OUTBOUND] dropping send: interface {} is offline (sent=false, further drops suppressed for 60s)",
                     name
                 ),
@@ -5565,7 +5556,7 @@ impl Transport {
         }
         for (name, silent_for) in &silent_warnings {
             crate::log(
-                &format!(
+                format!(
                     "[OUTBOUND] §1 WARNING: interface {} has not received inbound data for {:.0}s — possible half-open connection",
                     name, silent_for
                 ),
@@ -5599,7 +5590,7 @@ impl Transport {
             };
 
             let receipt = crate::packet::PacketReceipt::new_with_timeout(packet, timeout);
-            crate::log(&format!("Receipt created timeout={:.3}s hash={}", timeout, crate::hexrep(&receipt.hash, false)), crate::LOG_NOTICE, false, false);
+            crate::log(format!("Receipt created timeout={:.3}s hash={}", timeout, crate::hexrep(&receipt.hash, false)), crate::LOG_NOTICE, false, false);
             packet.receipt = Some(receipt.clone());
             state.receipts.push(receipt);
         }
@@ -5610,7 +5601,7 @@ impl Transport {
             crate::LOG_VERBOSE
         };
 
-        crate::log(&format!("Transport::outbound {} transmissions, sent={}{}", transmissions.len(), sent,
+        crate::log(format!("Transport::outbound {} transmissions, sent={}{}", transmissions.len(), sent,
             if queued_for_later { format!(" (own announce queued on {} interface(s))", queued_own_announces.len()) } else { String::new() }),
             tx_log_level, false, false);
         drop(state);
@@ -5924,7 +5915,7 @@ impl Transport {
         };
         state.path_table
             .entry(destination_hash.to_vec())
-            .or_insert_with(VecDeque::new)
+            .or_default()
             .push_front(best);
         state.path_table_dirty = true;
         if state.path_verified_this_session.contains(source_hash) {
@@ -6543,14 +6534,14 @@ impl Transport {
         // "Inbound DATA/LINKREQUEST/PROOF hops=… dest=…" line below carries
         // the same useful information for ops triage.
         if raw_ptype != ANNOUNCE {
-            crate::log(&format!("inbound_raw len={} ptype_byte={} ({})", raw.len(), raw_ptype, raw_ptype_str), crate::LOG_DEBUG, false, false);
+            crate::log(format!("inbound_raw len={} ptype_byte={} ({})", raw.len(), raw_ptype, raw_ptype_str), crate::LOG_DEBUG, false, false);
         }
         // IFAC flag check: if interface doesn't have IFAC, drop packets with IFAC flag
         if raw.len() > 2 && (raw[0] & 0x80) == 0x80 {
             if let Some(ref iface_name) = receiving_interface {
                 Transport::record_ifac_violation(iface_name);
             }
-            crate::log(&format!("inbound_raw IFAC drop len={} ptype={}", raw.len(), raw_ptype_str), crate::LOG_NOTICE, false, false);
+            crate::log(format!("inbound_raw IFAC drop len={} ptype={}", raw.len(), raw_ptype_str), crate::LOG_NOTICE, false, false);
             return false;
         }
         if raw.len() <= 2 {
@@ -6560,7 +6551,7 @@ impl Transport {
         packet.raw = raw;
         packet.receiving_interface = receiving_interface;
         if !packet.unpack() {
-            crate::log(&format!("inbound unpack FAILED len={} raw_ptype={}", packet.raw.len(), raw_ptype_str), crate::LOG_NOTICE, false, false);
+            crate::log(format!("inbound unpack FAILED len={} raw_ptype={}", packet.raw.len(), raw_ptype_str), crate::LOG_NOTICE, false, false);
             return false;
         }
         // NEVER REMOVE EVER — see DESIGN_PRINCIPLES.md §1
@@ -6589,7 +6580,7 @@ impl Transport {
                     Transport::record_protocol_violation(iface_name, "announce frame exceeds MTU");
                 }
                 crate::log(
-                    &format!(
+                    format!(
                         "Excessive announce packet frame size of {} bytes on {}, dropping it",
                         packet.raw.len(),
                         packet.receiving_interface.as_deref().unwrap_or("?")
@@ -6625,9 +6616,7 @@ impl Transport {
         if packet.packet_type == ANNOUNCE {
             let should_drop = {
                 let state = TRANSPORT.lock().unwrap();
-                if !state.drop_announces {
-                    false
-                } else if packet.context == crate::packet::PATH_RESPONSE {
+                if !state.drop_announces || packet.context == crate::packet::PATH_RESPONSE {
                     false
                 } else if let Some(ref dest_hash) = packet.destination_hash {
                     !state.announce_watchlist.contains(dest_hash.as_slice())
@@ -6647,7 +6636,7 @@ impl Transport {
             crate::announce_log::count_inbound_announce();
             crate::announce_log::flush_if_due();
             if crate::announce_log::is_whitelisted(packet.destination_hash.as_deref()) {
-                crate::log(&format!("Inbound {} hops={} dest={} ctx={} dtype={:?}", ptype_str, packet.hops,
+                crate::log(format!("Inbound {} hops={} dest={} ctx={} dtype={:?}", ptype_str, packet.hops,
                     packet.destination_hash.as_ref().map(|h| crate::hexrep(h, false)).unwrap_or_default(),
                     packet.context, packet.destination_type), crate::LOG_NOTICE, false, false);
             }
@@ -6660,7 +6649,7 @@ impl Transport {
                 // busy periods; demote to DEBUG. LINKREQUEST/PROOF inbound
                 // stay at NOTICE as path-establishment signals.
                 let lvl = if packet.packet_type == DATA { crate::LOG_DEBUG } else { crate::LOG_NOTICE };
-                crate::log(&format!("Inbound {} hops={} dest={} ctx={} dtype={:?}", ptype_str, packet.hops,
+                crate::log(format!("Inbound {} hops={} dest={} ctx={} dtype={:?}", ptype_str, packet.hops,
                     packet.destination_hash.as_ref().map(|h| crate::hexrep(h, false)).unwrap_or_default(),
                     packet.context, packet.destination_type), lvl, false, false);
             }
@@ -6693,17 +6682,14 @@ impl Transport {
                 || packet.context == crate::packet::CHANNEL
             {
                 true
-            } else if packet.destination_type == Some(crate::destination::DestinationType::Plain) {
+            } else if matches!(
+                packet.destination_type,
+                Some(crate::destination::DestinationType::Plain | crate::destination::DestinationType::Group)
+            ) {
                 if packet.packet_type != ANNOUNCE {
                     packet.hops <= 1
                 } else {
-                    false // Drop invalid PLAIN announce
-                }
-            } else if packet.destination_type == Some(crate::destination::DestinationType::Group) {
-                if packet.packet_type != ANNOUNCE {
-                    packet.hops <= 1
-                } else {
-                    false // Drop invalid GROUP announce
+                    false // Drop invalid PLAIN/GROUP announce
                 }
             } else if let Some(hash) = &packet.packet_hash {
                 if !state.packet_hashlist.contains(hash) && !state.packet_hashlist_prev.contains(hash) {
@@ -6772,7 +6758,7 @@ impl Transport {
             if let Some(ref iface_name) = packet.receiving_interface {
                 Transport::record_packet_filter_hit(iface_name, packet.raw.len());
             }
-            crate::log(&format!("Inbound FILTERED ptype={} ctx={}", packet.packet_type, packet.context), crate::LOG_NOTICE, false, false);
+            crate::log(format!("Inbound FILTERED ptype={} ctx={}", packet.packet_type, packet.context), crate::LOG_NOTICE, false, false);
             return false;
         }
         // Increment hops AFTER the filter — the filter uses hops to
@@ -6798,7 +6784,7 @@ impl Transport {
                 return false;
             }
         }
-        crate::log(&format!("[POST-FILTER] ptype={} dest={} dtype={:?} ctx={} hops={} — filter passed",
+        crate::log(format!("[POST-FILTER] ptype={} dest={} dtype={:?} ctx={} hops={} — filter passed",
             packet.packet_type,
             packet.destination_hash.as_ref().map(|h| crate::hexrep(h, false)).unwrap_or_default(),
             packet.destination_type,
@@ -6808,13 +6794,13 @@ impl Transport {
         if _trace_is_target { crate::log("[TRACE] target passed filter", crate::LOG_DEBUG, false, false); }
 
         // Handle control destination routing (lock already released)
-        crate::log(&format!("[PRE-CTRL] ptype={} dest={} ctrl_aspects={:?}",
+        crate::log(format!("[PRE-CTRL] ptype={} dest={} ctrl_aspects={:?}",
             packet.packet_type,
             packet.destination_hash.as_ref().map(|h| crate::hexrep(h, false)).unwrap_or_default(),
             control_aspects.as_ref().map(|v| v.iter().map(|s| s.as_str()).collect::<Vec<_>>()),
         ), crate::LOG_DEBUG, false, false);
         if let Some(ref aspects) = control_aspects {
-            if _trace_is_target { crate::log(&format!("[TRACE] target HIT control aspects={:?}", aspects), crate::LOG_DEBUG, false, false); }
+            if _trace_is_target { crate::log(format!("[TRACE] target HIT control aspects={:?}", aspects), crate::LOG_DEBUG, false, false); }
             match aspects.iter().map(|s| s.as_str()).collect::<Vec<_>>().as_slice() {
                 ["path", "request"] => Transport::path_request_handler(&packet.data, &packet),
                 ["tunnel", "synthesize"] => Transport::tunnel_synthesize_handler(&packet.data, &packet),
@@ -6823,12 +6809,11 @@ impl Transport {
             return true;
         }
 
-        if packet.context == CACHE_REQUEST {
-            if Transport::cache_request_packet(&packet) {
+        if packet.context == CACHE_REQUEST
+            && Transport::cache_request_packet(&packet) {
                 if _trace_is_target { crate::log("[TRACE] target HIT cache_request return", crate::LOG_NOTICE, false, false); }
                 return true;
             }
-        }
 
         let mut announce_should_add = false;
         if packet.packet_type == ANNOUNCE {
@@ -6902,7 +6887,7 @@ impl Transport {
                             crate::announce_log::count_valid();
                             if crate::announce_log::is_whitelisted(packet.destination_hash.as_deref()) {
                                 crate::log(
-                                    &format!(
+                                    format!(
                                         "Announce VALID dest={}",
                                         packet
                                             .destination_hash
@@ -6972,7 +6957,7 @@ impl Transport {
                             crate::announce_log::count_invalid();
                             if crate::announce_log::is_whitelisted(packet.destination_hash.as_deref()) {
                                 crate::log(
-                                    &format!(
+                                    format!(
                                         "Announce INVALID dest={}",
                                         packet
                                             .destination_hash
@@ -6992,7 +6977,7 @@ impl Transport {
             }
         }
 
-        crate::log(&format!("[POST-ANNOUNCE] ptype={} dest={} — made it past announce block",
+        crate::log(format!("[POST-ANNOUNCE] ptype={} dest={} — made it past announce block",
             packet.packet_type,
             packet.destination_hash.as_ref().map(|h| crate::hexrep(h, false)).unwrap_or_default(),
         ), crate::LOG_DEBUG, false, false);
@@ -7037,15 +7022,14 @@ impl Transport {
         };
 
         let inbound_lock_wait_started = Instant::now();
-        crate::log(&format!("[PRE-LOCK] ptype={} dest={} — about to acquire dispatch lock",
+        crate::log(format!("[PRE-LOCK] ptype={} dest={} — about to acquire dispatch lock",
             packet.packet_type,
             packet.destination_hash.as_ref().map(|h| crate::hexrep(h, false)).unwrap_or_default(),
         ), crate::LOG_DEBUG, false, false);
         let mut state = TRANSPORT.lock().unwrap();
         let inbound_wait_ms = inbound_lock_wait_started.elapsed().as_millis();
-        if inbound_wait_ms > 250 {
-        }
-        if _trace_is_target { crate::log(&format!("[TRACE] target acquired inbound state lock (waited {}ms)", inbound_wait_ms), crate::LOG_NOTICE, false, false); }
+        
+        if _trace_is_target { crate::log(format!("[TRACE] target acquired inbound state lock (waited {}ms)", inbound_wait_ms), crate::LOG_NOTICE, false, false); }
         let inbound_lock_started = Instant::now();
         let mut deferred_outbound: Vec<(String, Vec<u8>)> = Vec::new();
         let mut deferred_announce_callbacks: Vec<(AnnounceCallback, Vec<u8>, Identity, Vec<u8>, Option<Vec<u8>>, bool)> = Vec::new();
@@ -7056,7 +7040,7 @@ impl Transport {
         let mut deferred_proof_receipts: Vec<crate::packet::PacketReceipt> = Vec::new();
 
         let mut remember_packet_hash = true;
-        crate::log(&format!("[INBOUND-DISPATCH] ptype={} dest={} dtype={:?} ctx={} hops={}",
+        crate::log(format!("[INBOUND-DISPATCH] ptype={} dest={} dtype={:?} ctx={} hops={}",
             packet.packet_type,
             packet.destination_hash.as_ref().map(|h| crate::hexrep(h, false)).unwrap_or_default(),
             packet.destination_type,
@@ -7082,8 +7066,8 @@ impl Transport {
             }
         }
 
-        if packet.packet_type == ANNOUNCE {
-            if announce_should_add {
+        if packet.packet_type == ANNOUNCE
+            && announce_should_add {
                 if let (Some(destination_hash), Some(announced_identity)) = (
                     packet.destination_hash.as_deref(),
                     Self::extract_announce_identity(&packet),
@@ -7167,11 +7151,10 @@ impl Transport {
                                 }
                             }
 
-                            if packet.hops > 0 && packet.hops > entry_hops && retries > 0 {
-                                if now() < retransmit_timeout {
+                            if packet.hops > 0 && packet.hops > entry_hops && retries > 0
+                                && now() < retransmit_timeout {
                                     remove_entry = true;
                                 }
-                            }
                         }
 
                         if remove_entry {
@@ -7240,7 +7223,7 @@ impl Transport {
                         .any(|d| d.hash.as_slice() == destination_hash.as_slice());
                     if is_own_destination {
                         crate::log(
-                            &format!(
+                            format!(
                                 "Skipping own-destination echo: dest={} hops={}",
                                 crate::hexrep(destination_hash, false),
                                 packet.hops
@@ -7301,7 +7284,7 @@ impl Transport {
                         let destination_was_known = state
                             .path_table
                             .get(destination_hash.as_slice())
-                            .map_or(false, |routes| !routes.is_empty());
+                            .is_some_and(|routes| !routes.is_empty());
                         let is_new_emission = match new_emission_blob {
                             Some(ref blob) => {
                                 let interfaces = &state.interfaces;
@@ -7321,7 +7304,7 @@ impl Transport {
 
                         let deque = state.path_table
                             .entry(destination_hash.clone())
-                            .or_insert_with(VecDeque::new);
+                            .or_default();
                         admit_route(deque, new_entry);
 
                         // RNS/Transport.py appends the blob to the path entry's
@@ -7332,7 +7315,7 @@ impl Transport {
                                 let blobs = state
                                     .path_random_blobs
                                     .entry(destination_hash.clone())
-                                    .or_insert_with(VecDeque::new);
+                                    .or_default();
                                 if !destination_was_known {
                                     blobs.clear();
                                 }
@@ -7360,7 +7343,7 @@ impl Transport {
                         crate::transport::notify_path_added();
                         crate::announce_log::count_path_added();
                         if crate::announce_log::is_whitelisted(Some(destination_hash.as_slice())) {
-                            crate::log(&format!("Path added dest={} hops={} table_size={}",
+                            crate::log(format!("Path added dest={} hops={} table_size={}",
                                 crate::hexrep(destination_hash, false),
                                 packet.hops,
                                 state.path_table.len()),
@@ -7372,7 +7355,7 @@ impl Transport {
                         if state.transport_enabled {
                             if let Some(discovery_entry) = state.discovery_path_requests.remove(destination_hash.as_slice()) {
                                 if let Some(ref requesting_iface) = discovery_entry.requesting_interface {
-                                    crate::log(&format!(
+                                    crate::log(format!(
                                         "Got matching announce, answering waiting discovery path request for {} on {}",
                                         crate::hexrep(destination_hash, true), requesting_iface
                                     ), crate::LOG_DEBUG, false, false);
@@ -7540,7 +7523,6 @@ impl Transport {
                     }
                 }
             }
-        }
 
         // ── Inject/overwrite transport_id when path known ─────────────
         // Python Transport.py line 1492: when a packet arrives without
@@ -7557,7 +7539,7 @@ impl Transport {
                             let had_foreign = packet.transport_id.is_some();
                             packet.transport_id = Some(identity_hash.clone());
                             crate::log(
-                                &format!("[INJECT-TID] {} transport_id for ptype={} dest={} table_size={}",
+                                format!("[INJECT-TID] {} transport_id for ptype={} dest={} table_size={}",
                                     if had_foreign { "overwrote foreign" } else { "injected" },
                                     packet.packet_type,
                                     crate::hexrep(destination_hash, false),
@@ -7568,7 +7550,7 @@ impl Transport {
                     }
                 } else {
                     crate::log(
-                        &format!("[INJECT-MISS] no path for ptype={} dest={} table_size={}",
+                        format!("[INJECT-MISS] no path for ptype={} dest={} table_size={}",
                             packet.packet_type,
                             crate::hexrep(destination_hash, false),
                             state.path_table.len()),
@@ -7628,11 +7610,10 @@ impl Transport {
                                 if new_raw.len() > 2 + dst_len * 2 {
                                     new_raw.drain(2..2 + dst_len);
                                 }
-                            } else if remaining_hops == 0 {
-                                if new_raw.len() > 1 {
+                            } else if remaining_hops == 0
+                                && new_raw.len() > 1 {
                                     new_raw[1] = packet.hops;
                                 }
-                            }
 
                             if packet.packet_type == LINKREQUEST {
                                 let now_ts = now();
@@ -7653,9 +7634,9 @@ impl Transport {
                                 if let Some(name) = outbound_interface_name.as_ref() {
                                     if let Some(out_iface) = state.interfaces.iter().find(|i| &i.name == name) {
                                         if path_mtu.is_some() {
-                                            if out_iface.hw_mtu.is_none() {
-                                                path_mtu = None;
-                                            } else if !out_iface.autoconfigure_mtu && !out_iface.fixed_mtu {
+                                            if out_iface.hw_mtu.is_none()
+                                                || (!out_iface.autoconfigure_mtu && !out_iface.fixed_mtu)
+                                            {
                                                 path_mtu = None;
                                             } else if let Some(mtu) = path_mtu {
                                                 let mut clamp = mtu;
@@ -7687,10 +7668,8 @@ impl Transport {
                                         if original_had_signalling && path_mtu.is_none() && new_raw.len() >= crate::link::LINK_MTU_SIZE {
                                             new_raw.truncate(new_raw.len() - crate::link::LINK_MTU_SIZE);
                                         }
-                                    } else {
-                                    }
-                                } else {
-                                }
+                                    } 
+                                } 
 
                                 let link_entry = vec![
                                     LinkEntryValue::Timestamp(now_ts),
@@ -7724,7 +7703,7 @@ impl Transport {
                                 // silent drop here is indistinguishable from a
                                 // lost packet when debugging a relay chain.
                                 crate::log(
-                                    &format!("[TRANSIT-DROP] no usable path for ptype={} dest={} arrived_on={} (split-horizon)",
+                                    format!("[TRANSIT-DROP] no usable path for ptype={} dest={} arrived_on={} (split-horizon)",
                                         packet.packet_type,
                                         crate::hexrep(destination_hash, false),
                                         packet.receiving_interface.as_deref().unwrap_or("?")),
@@ -7838,13 +7817,13 @@ impl Transport {
             let dest_hex = packet.destination_hash.as_ref()
                 .map(|h| crate::hexrep(h, false))
                 .unwrap_or_default();
-            crate::log(&format!("[DATA-IN] ptype=DATA dtype={:?} dest={} ctx={} hops={}",
+            crate::log(format!("[DATA-IN] ptype=DATA dtype={:?} dest={} ctx={} hops={}",
                 packet.destination_type, dest_hex, packet.context, packet.hops),
                 crate::LOG_DEBUG, false, false);
-            if _trace_is_target { crate::log(&format!("[TRACE] target reached DATA branch dtype={:?}", packet.destination_type), crate::LOG_NOTICE, false, false); }
+            if _trace_is_target { crate::log(format!("[TRACE] target reached DATA branch dtype={:?}", packet.destination_type), crate::LOG_NOTICE, false, false); }
             if packet.destination_type == Some(crate::destination::DestinationType::Link) {
                 if _trace_is_target { crate::log("[TRACE] target → deferred_link_packets", crate::LOG_NOTICE, false, false); }
-                crate::log(&format!("[DATA-LINK] dest={} pushed to deferred_link_packets", dest_hex),
+                crate::log(format!("[DATA-LINK] dest={} pushed to deferred_link_packets", dest_hex),
                     crate::LOG_DEBUG, false, false);
                 deferred_link_packets.push(packet.clone());
             } else {
@@ -7881,7 +7860,7 @@ impl Transport {
                                     .and_then(|path| {
                                         path.receiving_interface.as_ref().map(|out_iface| {
                                             crate::log(
-                                                &format!("[FWD-PATH] DATA dest={} via_iface={} hops={} pkt_hops={}",
+                                                format!("[FWD-PATH] DATA dest={} via_iface={} hops={} pkt_hops={}",
                                                     crate::hexrep(destination_hash, false),
                                                     out_iface,
                                                     path.hops,
@@ -7903,7 +7882,7 @@ impl Transport {
 
                         if let Some((out_iface, new_raw)) = forward {
                             crate::log(
-                                &format!("[FWD-DATA] dispatching dest={} to iface={} raw_len={}",
+                                format!("[FWD-DATA] dispatching dest={} to iface={} raw_len={}",
                                     crate::hexrep(destination_hash, false),
                                     out_iface, new_raw.len(),
                                 ),
@@ -7919,7 +7898,7 @@ impl Transport {
                             }
                         } else {
                             crate::log(
-                                &format!("[FWD-NOPATH] DATA dest={} — no path entry found in path_table (table_size={})",
+                                format!("[FWD-NOPATH] DATA dest={} — no path entry found in path_table (table_size={})",
                                     crate::hexrep(destination_hash, false),
                                     state.path_table.len(),
                                 ),
@@ -7930,21 +7909,21 @@ impl Transport {
                         let registered: Vec<String> = state.destinations.iter()
                             .map(|d| format!("{}({:?})", crate::hexrep(&d.hash, false), d.dest_type))
                             .collect();
-                        crate::log(&format!("[DEST-RX] NO MATCH dest={} dtype={:?} ctx={} regcount={} registered=[{}]",
+                        crate::log(format!("[DEST-RX] NO MATCH dest={} dtype={:?} ctx={} regcount={} registered=[{}]",
                             crate::hexrep(destination_hash, false),
                             packet.destination_type,
                             packet.context,
                             state.destinations.len(),
                             registered.join(",")), crate::LOG_NOTICE, false, false);
                     } else if _trace_is_target {
-                        crate::log(&format!("[TRACE] target MATCHED {} destination(s)", matched), crate::LOG_NOTICE, false, false);
+                        crate::log(format!("[TRACE] target MATCHED {} destination(s)", matched), crate::LOG_NOTICE, false, false);
                     }
                 } else if _trace_is_target {
                     crate::log("[TRACE] target has no destination_hash!", crate::LOG_NOTICE, false, false);
                 }
             }
         } else if _trace_is_target {
-            crate::log(&format!("[TRACE] target packet_type={} (not DATA, no DATA branch)", packet.packet_type), crate::LOG_NOTICE, false, false);
+            crate::log(format!("[TRACE] target packet_type={} (not DATA, no DATA branch)", packet.packet_type), crate::LOG_NOTICE, false, false);
         }
 
         if packet.packet_type == PROOF {
@@ -7973,7 +7952,7 @@ impl Transport {
                             // Python checks: hops must match remaining_hops, and
                             // proof must arrive from the next-hop interface direction
                             if packet.hops != remaining_hops {
-                                crate::log(&format!("[LRPROOF-RELAY] link={} hop mismatch: proof_hops={} expected={}, not forwarding",
+                                crate::log(format!("[LRPROOF-RELAY] link={} hop mismatch: proof_hops={} expected={}, not forwarding",
                                     link_hex, packet.hops, remaining_hops), crate::LOG_DEBUG, false, false);
                             } else if packet.receiving_interface == nh_if {
                                 // Validate LRPROOF signature before forwarding (per spec)
@@ -7984,7 +7963,7 @@ impl Transport {
                                 let sig_valid = if let Some(ref dh) = dst_hash {
                                     validate_lrproof_signature(&packet.data, destination_hash, dh)
                                 } else {
-                                    crate::log(&format!("[LRPROOF-RELAY] link={} no destination hash in link_table entry", link_hex), crate::LOG_DEBUG, false, false);
+                                    crate::log(format!("[LRPROOF-RELAY] link={} no destination hash in link_table entry", link_hex), crate::LOG_DEBUG, false, false);
                                     false
                                 };
 
@@ -7994,7 +7973,7 @@ impl Transport {
                                             if new_raw.len() > 1 {
                                                 new_raw[1] = packet.hops;
                                             }
-                                            crate::log(&format!("[LRPROOF-RELAY] validated and forwarding link={} via rcvd_if={}", link_hex, name), crate::LOG_DEBUG, false, false);
+                                            crate::log(format!("[LRPROOF-RELAY] validated and forwarding link={} via rcvd_if={}", link_hex, name), crate::LOG_DEBUG, false, false);
                                             deferred_outbound.push((name.clone(), new_raw));
                                             forwarded_via_link_table = true;
                                             // Mark the link entry as validated
@@ -8002,17 +7981,17 @@ impl Transport {
                                                 *v = true;
                                             }
                                         } else {
-                                            crate::log(&format!("[LRPROOF-RELAY] link={} rcvd_if is None, cannot forward", link_hex), crate::LOG_WARNING, false, false);
+                                            crate::log(format!("[LRPROOF-RELAY] link={} rcvd_if is None, cannot forward", link_hex), crate::LOG_WARNING, false, false);
                                         }
                                     } else {
-                                        crate::log(&format!("[LRPROOF-RELAY] invalid signature for link={}, dropping proof", link_hex), crate::LOG_DEBUG, false, false);
+                                        crate::log(format!("[LRPROOF-RELAY] invalid signature for link={}, dropping proof", link_hex), crate::LOG_DEBUG, false, false);
                                     }
                             } else {
-                                crate::log(&format!("[LRPROOF-RELAY] link={} interface mismatch: received_on={:?} expected_nh={:?}, not forwarding",
+                                crate::log(format!("[LRPROOF-RELAY] link={} interface mismatch: received_on={:?} expected_nh={:?}, not forwarding",
                                     link_hex, packet.receiving_interface, nh_if), crate::LOG_DEBUG, false, false);
                             }
                         } else {
-                            crate::log(&format!("[LRPROOF-RELAY] link={} not in link_table (non-transport node), deferring to link handler",
+                            crate::log(format!("[LRPROOF-RELAY] link={} not in link_table (non-transport node), deferring to link handler",
                                 link_hex), crate::LOG_DEBUG, false, false);
                         }
                     }
@@ -8039,7 +8018,7 @@ impl Transport {
                                 }
                                 if let Some(iface) = find_interface_by_name(&mut state.interfaces, name) {
                                     crate::log(
-                                        &format!("[PROOF-FWD] forwarding PROOF dest={} via rcvd_if={}",
+                                        format!("[PROOF-FWD] forwarding PROOF dest={} via rcvd_if={}",
                                             crate::hexrep(destination_hash, false), name),
                                         crate::LOG_NOTICE, false, false,
                                     );
@@ -8049,7 +8028,7 @@ impl Transport {
                         } else if let Some(name) = outb.as_ref() {
                             state.reverse_table.insert(destination_hash.clone(), entry);
                             log(
-                                &format!("Proof received on wrong interface, not transporting via {}", name),
+                                format!("Proof received on wrong interface, not transporting via {}", name),
                                 LOG_DEBUG,
                                 false,
                                 false,
@@ -8074,7 +8053,7 @@ impl Transport {
                                     new_raw[1] = packet.hops;
                                 }
                                 crate::log(
-                                    &format!("[PROOF-FWD-FALLBACK] reverse_table miss, forwarding PROOF dest={} via path_iface={}",
+                                    format!("[PROOF-FWD-FALLBACK] reverse_table miss, forwarding PROOF dest={} via path_iface={}",
                                         crate::hexrep(destination_hash, false), name),
                                     crate::LOG_NOTICE, false, false,
                                 );
@@ -8082,7 +8061,7 @@ impl Transport {
                             }
                         } else {
                             crate::log(
-                                &format!("[PROOF-DROP] no reverse_table entry and no path for PROOF dest={}",
+                                format!("[PROOF-DROP] no reverse_table entry and no path for PROOF dest={}",
                                     crate::hexrep(destination_hash, false)),
                                 crate::LOG_NOTICE, false, false,
                             );
@@ -8100,10 +8079,10 @@ impl Transport {
         drop(state);
 
         for (iface_name, raw) in deferred_outbound {
-            crate::log(&format!("[DISPATCH-OUT] iface={} raw_len={}", iface_name, raw.len()),
+            crate::log(format!("[DISPATCH-OUT] iface={} raw_len={}", iface_name, raw.len()),
                 crate::LOG_DEBUG, false, false);
             if !Transport::dispatch_outbound(&iface_name, &raw) {
-                crate::log(&format!("[DISPATCH] outbound failed for interface {} (disconnected?), {} bytes dropped",
+                crate::log(format!("[DISPATCH] outbound failed for interface {} (disconnected?), {} bytes dropped",
                     iface_name, raw.len()), crate::LOG_WARNING, false, false);
             }
         }
@@ -8119,7 +8098,7 @@ impl Transport {
         }
 
         for (mut destination, destination_packet) in deferred_destination_receives {
-            crate::log(&format!("[DEST-DISPATCH] dest={} ptype={} dtype={:?} ctx={}",
+            crate::log(format!("[DEST-DISPATCH] dest={} ptype={} dtype={:?} ctx={}",
                 crate::hexrep(&destination.hash, false),
                 destination_packet.packet_type,
                 destination_packet.destination_type,
@@ -8128,7 +8107,7 @@ impl Transport {
             match destination.receive(&destination_packet) {
                 Ok(handled) => {
                     if handled {
-                        crate::log(&format!("[DEST-RX] OK dest={} ptype={}", crate::hexrep(&destination.hash, false), destination_packet.packet_type), crate::LOG_NOTICE, false, false);
+                        crate::log(format!("[DEST-RX] OK dest={} ptype={}", crate::hexrep(&destination.hash, false), destination_packet.packet_type), crate::LOG_NOTICE, false, false);
                         // Generate proof based on destination's proof strategy.
                         // CRITICAL: Python RNS only proves DATA packets (ptype=0), never LINKREQUEST
                         // packets (ptype=2). Sending a spurious PROOF for a LINKREQUEST violates the
@@ -8151,7 +8130,7 @@ impl Transport {
                     }
                 }
                 Err(e) => {
-                    crate::log(&format!("[DEST-RX] ERROR dest={} ptype={}: {}", crate::hexrep(&destination.hash, false), destination_packet.packet_type, e), crate::LOG_ERROR, false, false);
+                    crate::log(format!("[DEST-RX] ERROR dest={} ptype={}: {}", crate::hexrep(&destination.hash, false), destination_packet.packet_type, e), crate::LOG_ERROR, false, false);
                 }
             }
         }
@@ -8159,7 +8138,7 @@ impl Transport {
         for link_packet in deferred_link_packets {
             let is_link_proof = link_packet.packet_type == PROOF
                 && link_packet.destination_type == Some(crate::destination::DestinationType::Link);
-            crate::log(&format!("[LINK-DISPATCH] ptype={} dest={} dtype={:?} ctx={} len={} is_link_proof={}",
+            crate::log(format!("[LINK-DISPATCH] ptype={} dest={} dtype={:?} ctx={} len={} is_link_proof={}",
                 link_packet.packet_type,
                 link_packet.destination_hash.as_ref().map(|h| crate::hexrep(h, false)).unwrap_or_default(),
                 link_packet.destination_type,
@@ -8173,7 +8152,7 @@ impl Transport {
                 } else {
                     format!("<short:{}>", link_packet.data.len())
                 };
-                log(&format!("Inbound link PROOF proof_hash={} link={} data_len={}",
+                log(format!("Inbound link PROOF proof_hash={} link={} data_len={}",
                     proof_hash_hex,
                     link_packet.destination_hash.as_ref().map(|h| crate::hexrep(h, false)).unwrap_or_default(),
                     link_packet.data.len()), LOG_NOTICE, false, false);
@@ -8217,12 +8196,12 @@ impl Transport {
                         } else {
                             "?".to_string()
                         };
-                        log(&format!("Link PROOF matched no outstanding receipt proof_hash={} candidates={} tracked={} (already concluded, or never tracked)",
+                        log(format!("Link PROOF matched no outstanding receipt proof_hash={} candidates={} tracked={} (already concluded, or never tracked)",
                             proof_hash_hex, candidate_count, tracked), LOG_WARNING, false, false);
                     }
                 }
             } else if is_link_proof && !handled {
-                log(&format!("Link PROOF dispatch FAILED (link not found) link={}",
+                log(format!("Link PROOF dispatch FAILED (link not found) link={}",
                     link_packet.destination_hash.as_ref().map(|h| crate::hexrep(h, false)).unwrap_or_default()), LOG_WARNING, false, false);
             }
         }
@@ -8243,9 +8222,8 @@ impl Transport {
             });
         }
 
-        let held_ms = inbound_lock_started.elapsed().as_millis();
-        if held_ms > 500 {
-        }
+        let _held_ms = inbound_lock_started.elapsed().as_millis();
+        
 
         true
     }
@@ -8263,7 +8241,7 @@ impl Transport {
             if let Some(iface) = state.interfaces.iter_mut().find(|i| i.name == on_interface) {
                 if !iface.announce_queue.is_empty() {
                     log(
-                        &format!("Blocking recursive path request on {} due to queued announces", on_interface),
+                        format!("Blocking recursive path request on {} due to queued announces", on_interface),
                         LOG_EXTREME, false, false,
                     );
                     return;
@@ -8271,7 +8249,7 @@ impl Transport {
                 let now_ts = now();
                 if now_ts < iface.announce_allowed_at {
                     log(
-                        &format!("Blocking recursive path request on {} due to active announce cap", on_interface),
+                        format!("Blocking recursive path request on {} due to active announce cap", on_interface),
                         LOG_EXTREME, false, false,
                     );
                     return;
@@ -8332,7 +8310,7 @@ impl Transport {
 
         let dest_for_job = destination_hash_owned;
         spawn_transport_task(move || {
-            let request_tag = request_tag.unwrap_or_else(|| Identity::get_random_hash());
+            let request_tag = request_tag.unwrap_or_else(Identity::get_random_hash);
             let stamp_prs = Transport::stamps_enabled() && Transport::stamp_prs();
             let mut path_request_data = {
                 let state = TRANSPORT.lock().unwrap();
@@ -8367,7 +8345,7 @@ impl Transport {
                     path_request_data.extend_from_slice(&stamp);
                 } else {
                     crate::log(
-                        &format!(
+                        format!(
                             "Could not generate path request stamp for {} within {:.2}s, aborting PR",
                             crate::hexrep(&dest_for_job, true),
                             timeout
@@ -8413,7 +8391,7 @@ impl Transport {
             // path-request failures.
             let send_result = packet.send();
             crate::log(
-                &format!(
+                format!(
                     "[PATH_REQ] emitted dest={} iface={:?} send_ok={}",
                     crate::hexrep(&dest_for_job, false),
                     attached_interface,
@@ -8423,7 +8401,7 @@ impl Transport {
             );
             if let Err(e) = send_result {
                 crate::log(
-                    &format!(
+                    format!(
                         "[PATH_REQ] send error dest={} err={}",
                         crate::hexrep(&dest_for_job, false),
                         e,
@@ -8459,17 +8437,15 @@ impl Transport {
             return true;
         }
 
-        if packet.destination_type == Some(crate::destination::DestinationType::Plain) {
-            if packet.packet_type != ANNOUNCE {
+        if packet.destination_type == Some(crate::destination::DestinationType::Plain)
+            && packet.packet_type != ANNOUNCE {
                 return packet.hops <= 1;
             }
-        }
 
-        if packet.destination_type == Some(crate::destination::DestinationType::Group) {
-            if packet.packet_type != ANNOUNCE {
+        if packet.destination_type == Some(crate::destination::DestinationType::Group)
+            && packet.packet_type != ANNOUNCE {
                 return packet.hops <= 1;
             }
-        }
 
         if let Some(hash) = &packet.packet_hash {
             if !state.packet_hashlist.contains(hash) && !state.packet_hashlist_prev.contains(hash) {
@@ -8541,7 +8517,7 @@ pub(crate) fn validate_lrproof_signature(proof_data: &[u8], link_id: &[u8], dst_
     let expected_long = expected_short + crate::link::LINK_MTU_SIZE; // 99
 
     if proof_data.len() != expected_short && proof_data.len() != expected_long {
-        crate::log(&format!("[LRPROOF-VALIDATE] invalid proof data length {} (expected {} or {})",
+        crate::log(format!("[LRPROOF-VALIDATE] invalid proof data length {} (expected {} or {})",
             proof_data.len(), expected_short, expected_long), crate::LOG_DEBUG, false, false);
         return false;
     }
@@ -8549,7 +8525,7 @@ pub(crate) fn validate_lrproof_signature(proof_data: &[u8], link_id: &[u8], dst_
     let peer_identity = match Identity::recall(dst_hash) {
         Some(id) => id,
         None => {
-            crate::log(&format!("[LRPROOF-VALIDATE] cannot recall identity for destination {}",
+            crate::log(format!("[LRPROOF-VALIDATE] cannot recall identity for destination {}",
                 crate::hexrep(dst_hash, false)), crate::LOG_DEBUG, false, false);
             return false;
         }
@@ -8686,7 +8662,7 @@ fn announce_is_new_emission(
         Some(routes) if !routes.is_empty() => routes,
         _ => return true,
     };
-    if seen.map_or(false, |seen| seen.contains(blob)) {
+    if seen.is_some_and(|seen| seen.contains(blob)) {
         return false;
     }
     let newest_seen = seen
@@ -8697,7 +8673,7 @@ fn announce_is_new_emission(
     }
     // Not newer: only branch 4 can still accept it, and only once the
     // path has expired.
-    if routes.iter().any(|route| is_live(route)) {
+    if routes.iter().any(is_live) {
         return false;
     }
     let path_hops = routes.iter().map(|route| route.hops).min().unwrap_or(u8::MAX);
@@ -10261,7 +10237,7 @@ pub(crate) mod tests {
         {
             let mut state = TRANSPORT.lock().unwrap();
             let expires = now() + DESTINATION_TIMEOUT;
-            let deque = state.path_table.entry(dest.clone()).or_insert_with(VecDeque::new);
+            let deque = state.path_table.entry(dest.clone()).or_default();
             admit_route(deque, PathEntry {
                 timestamp: now(), next_hop: next_hop.clone(), hops: 2, expires,
                 receiving_interface: Some(old_iface.to_string()), packet_hash: vec![1; 32],
@@ -10777,7 +10753,7 @@ pub(crate) mod tests {
                 .filter(|h| {
                     state
                         .published_destinations
-                        .get(*h)
+                        .get(h)
                         .map(|p| p.last_announced_at > 0.0)
                         .unwrap_or(false)
                 })
@@ -11632,7 +11608,7 @@ pub(crate) mod tests {
         packet.pack().expect("pack");
         assert!(Transport::outbound(&mut packet), "a packet for the peer is sent, not dropped as offline");
         assert!(
-            captured.lock().unwrap().iter().any(|raw| *raw == packet.raw),
+            captured.lock().unwrap().contains(&packet.raw),
             "the packet reaches the peer"
         );
 
@@ -13185,7 +13161,7 @@ pub(crate) mod tests {
         raw.extend_from_slice(&local_hash[..dst_len]);
         raw.extend_from_slice(&dest_hash);
         raw.push(crate::packet::NONE);
-        raw.extend_from_slice(&vec![0x55; 64]);
+        raw.extend_from_slice(&[0x55; 64]);
 
         Transport::inbound(raw, Some(arrival.to_string()));
 
@@ -13391,7 +13367,7 @@ pub(crate) mod tests {
         raw.extend_from_slice(&local_hash[..dst_len]);
         raw.extend_from_slice(&dest_hash);
         raw.push(crate::packet::NONE);
-        raw.extend_from_slice(&vec![0x55; 64]);
+        raw.extend_from_slice(&[0x55; 64]);
 
         Transport::inbound(raw, Some(bridge.to_string()));
 
@@ -14625,7 +14601,7 @@ pub(crate) mod tests {
             .expect("announce destination");
             let public_key = identity.get_public_key().expect("pubkey");
             let random_hash = [0x3Cu8; 10];
-            let app_data: Vec<u8> = std::iter::repeat(0x6Bu8).take(app_data_len).collect();
+            let app_data: Vec<u8> = std::iter::repeat_n(0x6Bu8, app_data_len).collect();
 
             let mut signed_data = Vec::new();
             signed_data.extend_from_slice(&destination.hash);
@@ -14856,7 +14832,7 @@ mod reannounce_cadence_tests {
     /// and eventually stops being rebroadcast (PARITY-AUDIT-1.5.2.md B28).
     #[test]
     fn automatic_reannounce_period_clears_the_common_rate_target() {
-        assert!(super::AUTO_ANNOUNCE_HOLDOFF_SECS >= 3600.0);
+        const _: () = assert!(super::AUTO_ANNOUNCE_HOLDOFF_SECS >= 3600.0);
         // And it is the reference's own cadence: lxmd announce_interval = 360 min.
         assert_eq!(super::AUTO_ANNOUNCE_HOLDOFF_SECS, 6.0 * 60.0 * 60.0);
     }

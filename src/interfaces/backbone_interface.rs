@@ -117,7 +117,7 @@ impl BackboneInterface {
                 Ok(l) => l,
                 Err(e) => {
                     log(
-                        &format!("Failed to bind BackboneInterface to {}: {}", bind_addr, e),
+                        format!("Failed to bind BackboneInterface to {}: {}", bind_addr, e),
                         crate::LOG_ERROR,
                         false,
                         false,
@@ -132,7 +132,7 @@ impl BackboneInterface {
             }
 
             log(
-                &format!("BackboneInterface listening on {}", bind_addr),
+                format!("BackboneInterface listening on {}", bind_addr),
                 crate::LOG_VERBOSE,
                 false,
                 false,
@@ -148,7 +148,7 @@ impl BackboneInterface {
                     }
                     Err(e) => {
                         log(
-                            &format!("BackboneInterface accept error: {}", e),
+                            format!("BackboneInterface accept error: {}", e),
                             crate::LOG_ERROR,
                             false,
                             false,
@@ -248,7 +248,7 @@ impl BackboneInterface {
                 }
 
                 log(
-                    &format!("Spawned new BackboneClient Interface: {}", spawned_arc.lock().unwrap()),
+                    format!("Spawned new BackboneClient Interface: {}", spawned_arc.lock().unwrap()),
                     crate::LOG_VERBOSE,
                     false,
                     false,
@@ -273,7 +273,7 @@ impl BackboneInterface {
             }
             Err(e) => {
                 log(
-                    &format!("Failed to create spawned BackboneClient: {}", e),
+                    format!("Failed to create spawned BackboneClient: {}", e),
                     crate::LOG_ERROR,
                     false,
                     false,
@@ -328,9 +328,7 @@ impl BackboneInterface {
         }
 
         for addr in &addrs {
-            if prefer_ipv6 && addr.is_ipv6() {
-                return Ok((addr.ip().to_string(), port));
-            } else if !prefer_ipv6 && addr.is_ipv4() {
+            if (prefer_ipv6 && addr.is_ipv6()) || (!prefer_ipv6 && addr.is_ipv4()) {
                 return Ok((addr.ip().to_string(), port));
             }
         }
@@ -342,19 +340,22 @@ impl BackboneInterface {
         self.spawned_interfaces.lock().unwrap().len()
     }
 
-    pub fn to_string(&self) -> String {
+}
+
+impl std::fmt::Display for BackboneInterface {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let ip_str = if self.bind_ip.contains(':') {
             format!("[{}]", self.bind_ip)
         } else {
             self.bind_ip.clone()
         };
-        format!("BackboneInterface[{}/{}:{}]", self.base.name.as_ref().unwrap_or(&"unnamed".to_string()), ip_str, self.bind_port)
-    }
-}
-
-impl std::fmt::Display for BackboneInterface {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.to_string())
+        write!(
+            f,
+            "BackboneInterface[{}/{}:{}]",
+            self.base.name.as_deref().unwrap_or("unnamed"),
+            ip_str,
+            self.bind_port
+        )
     }
 }
 
@@ -514,7 +515,7 @@ impl BackboneClientInterface {
 
     fn initial_connect(&mut self) -> Result<(), String> {
         log(
-            &format!("Establishing TCP connection for {}...", self.to_string()),
+            format!("Establishing TCP connection for {}...", self),
             crate::LOG_DEBUG,
             false,
             false,
@@ -523,7 +524,7 @@ impl BackboneClientInterface {
         self.connect(true)?;
 
         log(
-            &format!("TCP connection for {} established", self.to_string()),
+            format!("TCP connection for {} established", self),
             crate::LOG_DEBUG,
             false,
             false,
@@ -585,7 +586,7 @@ impl BackboneClientInterface {
             if let Some(max) = max_tries {
                 if attempts as usize >= max {
                     crate::log(
-                        &format!("Backbone reconnect: max attempts ({}) reached, giving up", max),
+                        format!("Backbone reconnect: max attempts ({}) reached, giving up", max),
                         crate::LOG_ERROR,
                         false,
                         false,
@@ -600,7 +601,7 @@ impl BackboneClientInterface {
             attempts += 1;
 
             crate::log(
-                &format!("Backbone reconnect attempt {}...", attempts),
+                format!("Backbone reconnect attempt {}...", attempts),
                 crate::LOG_NOTICE,
                 false,
                 false,
@@ -621,7 +622,7 @@ impl BackboneClientInterface {
             }
 
             crate::log(
-                &format!("Backbone reconnect attempt {} failed", attempts),
+                format!("Backbone reconnect attempt {} failed", attempts),
                 crate::LOG_WARNING,
                 false,
                 false,
@@ -669,9 +670,9 @@ impl BackboneClientInterface {
             let probe_interval = std::cmp::max(probe_after_secs / 5, 1);
             let probes = Self::TCP_PROBES;
             if let Err(e) = Self::apply_tcp_keepalive(&stream, probe_after_secs, probe_interval, probes, user_timeout) {
-                crate::log(&format!("Failed to update TCP keepalive: {}", e), crate::LOG_ERROR, false, false);
+                crate::log(format!("Failed to update TCP keepalive: {}", e), crate::LOG_ERROR, false, false);
             } else {
-                crate::log(&format!("TCP keepalive updated: probe_after={}s interval={}s timeout={}s", probe_after_secs, probe_interval, user_timeout), crate::LOG_DEBUG, false, false);
+                crate::log(format!("TCP keepalive updated: probe_after={}s interval={}s timeout={}s", probe_after_secs, probe_interval, user_timeout), crate::LOG_DEBUG, false, false);
             }
         }
     }
@@ -728,7 +729,7 @@ impl BackboneClientInterface {
                         Ok(socket) => socket,
                         Err(e) => {
                             crate::log(
-                                &format!("Backbone read loop: socket clone failed: {}", e),
+                                format!("Backbone read loop: socket clone failed: {}", e),
                                 crate::LOG_WARNING,
                                 false,
                                 false,
@@ -754,7 +755,7 @@ impl BackboneClientInterface {
 
                 if let Err(e) = socket.set_read_timeout(Some(Duration::from_secs(Self::READ_WAKE_INTERVAL))) {
                     crate::log(
-                        &format!("Backbone read loop: set_read_timeout failed: {}", e),
+                        format!("Backbone read loop: set_read_timeout failed: {}", e),
                         crate::LOG_WARNING,
                         false,
                         false,
@@ -794,7 +795,7 @@ impl BackboneClientInterface {
                         }
                         Err(e) => {
                             crate::log(
-                                &format!("Read error on {}: {}", iface.lock().unwrap(), e),
+                                format!("Read error on {}: {}", iface.lock().unwrap(), e),
                                 crate::LOG_ERROR,
                                 false,
                                 false,
@@ -819,7 +820,7 @@ impl BackboneClientInterface {
                         crate::transport::Transport::deregister_interface_stub(name);
                         crate::transport::Transport::unregister_outbound_handler(name);
                         crate::log(
-                            &format!("Backbone server client disconnected, deregistered interface {}", name),
+                            format!("Backbone server client disconnected, deregistered interface {}", name),
                             crate::LOG_NOTICE,
                             false,
                             false,
@@ -917,7 +918,7 @@ impl BackboneClientInterface {
     fn discard_overlong_frame_buffer(&mut self, hw_mtu: usize) {
         if crate::interfaces::interface::frame_buffer_exceeded(self.frame_buffer.len(), hw_mtu) {
             crate::log(
-                &format!(
+                format!(
                     "Dropping {} B of unterminated frame data on {}",
                     self.frame_buffer.len(),
                     self.base.name.as_deref().unwrap_or("BackboneInterface")
@@ -1017,7 +1018,7 @@ impl BackboneClientInterface {
                 }
 
                 crate::log(
-                    &format!("[HEARTBEAT] iface={} synthesize_tunnel", iname),
+                    format!("[HEARTBEAT] iface={} synthesize_tunnel", iname),
                     crate::LOG_DEBUG,
                     false,
                     false,
@@ -1045,19 +1046,22 @@ impl BackboneClientInterface {
         self.socket = None;
     }
 
-    pub fn to_string(&self) -> String {
+}
+
+impl std::fmt::Display for BackboneClientInterface {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let ip_str = if self.target_ip.contains(':') {
             format!("[{}]", self.target_ip)
         } else {
             self.target_ip.clone()
         };
-        format!("BackboneClientInterface[{}/{}:{}]", self.base.name.as_ref().unwrap_or(&"unnamed".to_string()), ip_str, self.target_port)
-    }
-}
-
-impl std::fmt::Display for BackboneClientInterface {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.to_string())
+        write!(
+            f,
+            "BackboneClientInterface[{}/{}:{}]",
+            self.base.name.as_deref().unwrap_or("unnamed"),
+            ip_str,
+            self.target_port
+        )
     }
 }
 
@@ -1098,8 +1102,8 @@ mod tests {
 
         iface.frame_buffer.extend_from_slice(&framed(&vec![0x41u8; min]));
         iface.frame_buffer.extend_from_slice(&framed(&vec![0x42u8; min + 1]));
-        iface.frame_buffer.extend_from_slice(&framed(&vec![0x43u8; 64]));
-        iface.frame_buffer.extend_from_slice(&framed(&vec![0x44u8; 65]));
+        iface.frame_buffer.extend_from_slice(&framed(&[0x43u8; 64]));
+        iface.frame_buffer.extend_from_slice(&framed(&[0x44u8; 65]));
 
         let frames = iface.drain_frames();
         assert_eq!(

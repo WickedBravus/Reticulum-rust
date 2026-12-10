@@ -297,7 +297,7 @@ print(f"{v:.12f}")
         .announce(Some(app_payload), false, None, None, false)
         .expect("announce")
         .expect("packet");
-    ann_pkt.pack();
+    let _ = ann_pkt.pack();
     assert!(!ann_pkt.raw.is_empty());
 
     let py_ann_out = run_py(
@@ -461,7 +461,7 @@ fn t04_negative_enforcement_violation_counters_and_legacy_discovery_compat() {
         .announce(Some(b"plain"), false, None, None, false)
         .unwrap()
         .unwrap();
-    unstamped_ann.pack();
+    let _ = unstamped_ann.pack();
 
     Transport::reset_stamp_config_to_defaults();
     Identity::reset_validation_caches();
@@ -501,7 +501,7 @@ fn t04_negative_enforcement_violation_counters_and_legacy_discovery_compat() {
         .announce(Some(b"weak"), false, None, None, false)
         .unwrap()
         .unwrap();
-    weak_ann.pack();
+    let _ = weak_ann.pack();
     Transport::reset_stamp_config_to_defaults();
     Identity::reset_validation_caches();
     assert!(matches!(
@@ -752,10 +752,8 @@ fn t06_fuzz_10000_malformed_packets_and_concurrent_stamp_cancellation() {
         }
         let slice = &buf[..len];
 
-        if let Some((dst, _tid, tag, stamp)) = Transport::parse_path_request(slice) {
-            if let Some(st) = stamp {
-                let _ = Transport::validate_pr_stamp(dst, tag, st, 15.8);
-            }
+        if let Some((dst, _tid, tag, Some(st))) = Transport::parse_path_request(slice) {
+            let _ = Transport::validate_pr_stamp(dst, tag, st, 15.8);
         }
         let split = len / 2;
         let _ = stamps::stamp_value(&slice[..split], &slice[split..]);
