@@ -13,6 +13,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::Deserialize;
 
 pub const DB_FILE: &str = "announces.db";
+pub const PENDING_AUTO_FLUSH_THRESHOLD: usize = 128;
 const CURRENT_VERSION: i64 = 1;
 const BATCH_CHUNK: usize = 4096;
 
@@ -67,6 +68,9 @@ impl AnnounceCache {
                 interface_reference,
             },
         );
+        if self.pending.len() >= PENDING_AUTO_FLUSH_THRESHOLD {
+            let _ = self.flush();
+        }
     }
 
     pub fn pending_count(&self) -> usize {

@@ -165,3 +165,30 @@ print("PY_ANNOUNCE_CACHE_OK")
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn sqlite_announce_cache_auto_flushes_at_threshold() {
+    let dir = unique_temp_dir("auto_flush");
+    let db_path = dir.join("announces.db");
+    let mut cache = AnnounceCache::open(db_path.clone()).expect("open");
+    for i in 0u32..reticulum_rust::announce_cache::PENDING_AUTO_FLUSH_THRESHOLD as u32 {
+        let mut h = vec![0u8; 32];
+        h[..4].copy_from_slice(&i.to_be_bytes());
+        cache.store(h, format!("pkt-{i}").into_bytes(), Some("TCP0".to_string()));
+    }
+    assert_eq!(
+        cache.pending_count(),
+        0,
+        "pending buffer must auto-flush once PENDING_AUTO_FLUSH_THRESHOLD is reached"
+    );
+    drop(cache);
+
+    let reopened = AnnounceCache::open(db_path).expect("reopen");
+    let mut probe = vec![0u8; 32];
+    probe[..4].copy_from_slice(&42u32.to_be_bytes());
+    assert_eq!(
+        reopened.fetch(&probe),
+        Some((b"pkt-42".to_vec(), Some("TCP0".to_string())))
+    );
+    let _ = fs::remove_dir_all(&dir);
+}

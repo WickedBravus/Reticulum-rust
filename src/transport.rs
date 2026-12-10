@@ -4493,6 +4493,7 @@ impl Transport {
             state.path_table_dirty = false;
             state.path_table_last_saved = now();
             drop(state);
+            crate::announce_cache::flush_announces();
             Transport::save_path_table();
             state = TRANSPORT.lock().unwrap();
         }
