@@ -28,6 +28,7 @@ pub mod send_assertion;
 pub mod resolver;
 pub mod resource;
 pub mod reticulum;
+pub mod stamps;
 pub mod transport;
 pub mod ffi;
 pub mod cffi;

@@ -27,12 +27,15 @@ type HmacSha256 = Hmac<Sha256>;
 type Aes256CbcEnc = Encryptor<Aes256>;
 type Aes256CbcDec = Decryptor<Aes256>;
 
+use std::collections::VecDeque;
+
 // Constants
 pub const CURVE: &str = "Curve25519";
 pub const KEYSIZE: usize = 512; // bits (256 for encryption + 256 for signing)
 pub const RATCHETSIZE: usize = 256; // bits
 pub const TOKEN_OVERHEAD: usize = 48;
 pub const AES128_BLOCKSIZE: usize = 16;
+pub const AES256_BLOCKSIZE: usize = 16;
 const RATCHET_EXPIRY: u64 = 60 * 60 * 24 * 30; // seconds (30 days)
 
 pub const HASHLENGTH: usize = 256;
@@ -40,9 +43,96 @@ pub const SIGLENGTH: usize = KEYSIZE;
 pub const NAME_HASH_LENGTH: usize = 80;
 pub const TRUNCATED_HASHLENGTH: usize = crate::reticulum::TRUNCATED_HASHLENGTH;
 
+// RNS 1.6.2 Announce Extended Payload / Destination Stamp constants
+pub const STAMPLENGTH: usize = 14;
+pub const EXTHEADERLENGTH: usize = 2;
+pub const LRCOSTLENGTH: usize = 2;
+pub const EXTPAYLOADLENGTH: usize = EXTHEADERLENGTH + STAMPLENGTH + LRCOSTLENGTH; // 18 bytes
+pub const EXTPAYLOADMARKER: u8 = 0xC1;
+
+pub const ANNOUNCE_VALID_CACHE_MAX: usize = 384;
+pub const ANNOUNCE_INVALID_CACHE_MAX: usize = 384;
+
+#[derive(Clone, Debug)]
+pub struct ValidAnnounceInfo {
+    pub destination_hash: Vec<u8>,
+    pub public_key: Vec<u8>,
+    pub name_hash: Vec<u8>,
+    pub ratchet: Option<Vec<u8>>,
+    pub app_data: Option<Vec<u8>>,
+    pub stamp: Option<Vec<u8>>,
+    pub stamp_value: Option<f64>,
+    pub lr_cost: Option<f64>,
+}
+
+#[derive(Clone, Debug)]
+pub enum AnnounceValidationResult {
+    Valid(ValidAnnounceInfo),
+    NoStamp,
+    InvalidStamp { value: f64, required: f64 },
+    Blackholed,
+    Invalid,
+}
+
+#[derive(Clone, Debug)]
+enum CachedInvalidReason {
+    Invalid,
+    NoStamp,
+    Blackholed,
+    InvalidStamp(f64),
+}
+
+#[derive(Default)]
+struct AnnounceValidationCaches {
+    valid_map: HashMap<Vec<u8>, ValidAnnounceInfo>,
+    valid_order: VecDeque<Vec<u8>>,
+    invalid_map: HashMap<Vec<u8>, CachedInvalidReason>,
+    invalid_order: VecDeque<Vec<u8>>,
+}
+
+impl AnnounceValidationCaches {
+    fn reset(&mut self) {
+        self.valid_map.clear();
+        self.valid_order.clear();
+        self.invalid_map.clear();
+        self.invalid_order.clear();
+    }
+
+    fn insert_valid(&mut self, packet_hash: Vec<u8>, info: ValidAnnounceInfo) {
+        self.invalid_map.remove(&packet_hash);
+        if !self.valid_map.contains_key(&packet_hash) {
+            self.valid_order.push_back(packet_hash.clone());
+        }
+        self.valid_map.insert(packet_hash, info);
+        while self.valid_map.len() > ANNOUNCE_VALID_CACHE_MAX {
+            if let Some(oldest) = self.valid_order.pop_front() {
+                self.valid_map.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn insert_invalid(&mut self, packet_hash: Vec<u8>, reason: CachedInvalidReason) {
+        if !self.invalid_map.contains_key(&packet_hash) {
+            self.invalid_order.push_back(packet_hash.clone());
+        }
+        self.invalid_map.insert(packet_hash, reason);
+        while self.invalid_map.len() > ANNOUNCE_INVALID_CACHE_MAX {
+            if let Some(oldest) = self.invalid_order.pop_front() {
+                self.invalid_map.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+    }
+}
+
 static KNOWN_RATCHETS: Lazy<Mutex<HashMap<Vec<u8>, RatchetEntry>>> = Lazy::new(|| Mutex::new(HashMap::new()));
 static RATCHET_PERSIST_LOCK: Lazy<Mutex<()>> = Lazy::new(|| Mutex::new(()));
 static KNOWN_DESTINATIONS: Lazy<Mutex<KnownDestinations>> = Lazy::new(|| Mutex::new(KnownDestinations::default()));
+static ANNOUNCE_CACHES: Lazy<Mutex<AnnounceValidationCaches>> =
+    Lazy::new(|| Mutex::new(AnnounceValidationCaches::default()));
 
 /// Token implementation - Modified Fernet without VERSION/TIMESTAMP overhead
 pub struct Token {
@@ -305,6 +395,51 @@ impl Identity {
             identity.update_hashes();
         }
         identity
+    }
+
+    /// Create a new identity with an embedded PoW stamp (`RNS 1.6.2`).
+    /// Zero extra wire bytes: `material = sig_pub (32)`, `stamp = enc_pub (32)`.
+    pub fn new_stamped(stamp_value: f64) -> Result<Self, String> {
+        let mut sign_key_bytes = [0u8; 32];
+        OsRng.fill_bytes(&mut sign_key_bytes);
+        let sign_prv = Ed25519PrivateKey::from_bytes(&sign_key_bytes)
+            .map_err(|e| format!("Failed to create Ed25519 private key: {e}"))?;
+        let sign_pub = Ed25519PublicKey::from(&sign_prv);
+
+        let (enc_prv, enc_pub) = if stamp_value > 0.0 {
+            let (prv_bytes, _pub_bytes, _val) =
+                crate::stamps::generate_stamped_key(sign_pub.as_bytes(), stamp_value)
+                    .ok_or_else(|| "Stamped identity key generation failed".to_string())?;
+            let prv = X25519PrivateKey::from(prv_bytes);
+            let pub_k = X25519PublicKey::from(&prv);
+            (prv, pub_k)
+        } else {
+            let mut enc_key_bytes = [0u8; 32];
+            OsRng.fill_bytes(&mut enc_key_bytes);
+            let prv = X25519PrivateKey::from(enc_key_bytes);
+            let pub_k = X25519PublicKey::from(&prv);
+            (prv, pub_k)
+        };
+
+        let mut identity = Identity {
+            encryption_prv_key: Some(enc_prv),
+            encryption_pub_key: Some(enc_pub),
+            signing_prv_key: Some(sign_prv),
+            signing_pub_key: Some(sign_pub),
+            hash: None,
+            ratchets: HashMap::new(),
+            storage_path: None,
+        };
+        identity.update_hashes();
+        Ok(identity)
+    }
+
+    /// Compute the identity-embedded PoW stamp value (`RNS 1.6.2`).
+    /// Evaluates `stamps::stamp_value(sig_pub, enc_pub)` with zero heap allocations.
+    pub fn get_value(&self) -> Option<f64> {
+        let enc_pub = self.encryption_pub_key.as_ref()?;
+        let sign_pub = self.signing_pub_key.as_ref()?;
+        Some(crate::stamps::stamp_value(sign_pub.as_bytes(), enc_pub.as_bytes()))
     }
 
     /// Generate new encryption and signing keys
@@ -822,12 +957,27 @@ impl Identity {
     /// a repeated announce writes nothing. The map is updated even when the
     /// write fails; the error is returned.
     pub fn remember_destination(destination_hash: &[u8], public_key: &[u8], app_data: Option<Vec<u8>>) -> Result<(), String> {
+        Self::remember_destination_162(destination_hash, public_key, app_data, None, 0.0, None)
+    }
+
+    /// 1.6.2 remember_destination storing stamp bytes, stamp_value, and announced lr_cost.
+    pub fn remember_destination_162(
+        destination_hash: &[u8],
+        public_key: &[u8],
+        app_data: Option<Vec<u8>>,
+        stamp: Option<Vec<u8>>,
+        stamp_value: f64,
+        lr_cost: Option<f64>,
+    ) -> Result<(), String> {
         let mut known = KNOWN_DESTINATIONS.lock().unwrap();
         known.ensure_loaded();
-        let Some(entry) = crate::known_destinations::merge(
+        let Some(entry) = crate::known_destinations::merge_with_stamp(
             known.map.get(destination_hash),
             public_key,
             app_data,
+            stamp,
+            stamp_value,
+            lr_cost,
             unix_now_secs(),
         ) else {
             return Ok(());
@@ -884,6 +1034,27 @@ impl Identity {
         known.map.get(destination_hash).map(|entry| entry.public_key.clone())
     }
 
+    /// Recall last heard announce stamp value for a destination (`RNS 1.6.2`).
+    pub fn recall_stamp_value(destination_hash: &[u8]) -> Option<f64> {
+        let mut known = KNOWN_DESTINATIONS.lock().unwrap();
+        known.ensure_loaded();
+        known.map.get(destination_hash).map(|entry| entry.stamp_value)
+    }
+
+    /// Recall the link request stamp cost announced by a destination (`RNS 1.6.2`).
+    pub fn recall_link_cost(destination_hash: &[u8]) -> Option<f64> {
+        let mut known = KNOWN_DESTINATIONS.lock().unwrap();
+        known.ensure_loaded();
+        known.map.get(destination_hash).and_then(|entry| entry.lr_cost)
+    }
+
+    /// Reset announce validation and invalidation caches (called on blackhole updates).
+    pub fn reset_validation_caches() {
+        if let Ok(mut caches) = ANNOUNCE_CACHES.lock() {
+            caches.reset();
+        }
+    }
+
     /// Test-only: inject a known destination in memory, not into storage.
     /// Loads first, so a later load does not replace it.
     #[cfg(test)]
@@ -894,6 +1065,9 @@ impl Identity {
             public_key: public_key.to_vec(),
             app_data: None,
             last_seen: unix_now_secs(),
+            stamp: None,
+            stamp_value: 0.0,
+            lr_cost: None,
         });
     }
 
@@ -906,6 +1080,322 @@ impl Identity {
     }
 
     // ===== Announce Validation =====
+
+    /// Full RNS 1.6.2 announce validation with bounded validation caches (384/384),
+    /// `0xC1` extended payload / destination stamp enforcement, blackhole checks,
+    /// Ed25519 verification, and known-key collision protection.
+    ///
+    /// Hot-path memory efficiency: stack-allocated `[u8; 90]` stamp material buffer,
+    /// zero redundant clones, and early rejection before Ed25519 verification.
+    pub fn validate_announce_162(
+        packet_data: &[u8],
+        destination_hash: &[u8],
+        packet_hash: Option<&[u8]>,
+        context_flag: u8,
+        required_value: f64,
+        stamps_enabled: bool,
+        stamps_enforced: bool,
+        blackholed_identities: &std::collections::HashSet<Vec<u8>>,
+    ) -> AnnounceValidationResult {
+        // 1. Check bounded announce invalidation & validation caches
+        if let Some(ph) = packet_hash {
+            if let Ok(caches) = ANNOUNCE_CACHES.lock() {
+                if let Some(cached_inv) = caches.invalid_map.get(ph) {
+                    match cached_inv {
+                        CachedInvalidReason::NoStamp => {
+                            if stamps_enabled && stamps_enforced {
+                                return AnnounceValidationResult::NoStamp;
+                            }
+                        }
+                        CachedInvalidReason::Blackholed => {
+                            return AnnounceValidationResult::Blackholed;
+                        }
+                        CachedInvalidReason::Invalid => {
+                            return AnnounceValidationResult::Invalid;
+                        }
+                        CachedInvalidReason::InvalidStamp(rcvd_val) => {
+                            if stamps_enabled
+                                && stamps_enforced
+                                && crate::stamps::quantize_cost(required_value)
+                                    > crate::stamps::quantize_cost(*rcvd_val)
+                            {
+                                return AnnounceValidationResult::InvalidStamp {
+                                    value: *rcvd_val,
+                                    required: required_value,
+                                };
+                            }
+                            // Else: lower cost on this interface, allow re-validation
+                        }
+                    }
+                }
+                if let Some(cached_valid) = caches.valid_map.get(ph) {
+                    if stamps_enabled && stamps_enforced {
+                        match cached_valid.stamp_value {
+                            None => return AnnounceValidationResult::NoStamp,
+                            Some(val) => {
+                                if crate::stamps::quantize_cost(required_value)
+                                    > crate::stamps::quantize_cost(val)
+                                {
+                                    return AnnounceValidationResult::InvalidStamp {
+                                        value: val,
+                                        required: required_value,
+                                    };
+                                }
+                            }
+                        }
+                    }
+                    return AnnounceValidationResult::Valid(cached_valid.clone());
+                }
+            }
+        }
+
+        let key_len = KEYSIZE / 8; // 64
+        let name_len = NAME_HASH_LENGTH / 8; // 10
+        let rnd_len = 10usize;
+        let ratchet_len = RATCHETSIZE / 8; // 32
+        let sig_len = SIGLENGTH / 8; // 64
+
+        if destination_hash.len() != TRUNCATED_HASHLENGTH / 8 {
+            return AnnounceValidationResult::Invalid;
+        }
+        let has_ratchet = context_flag == crate::packet::FLAG_SET;
+        let min_len = key_len + name_len + rnd_len + (if has_ratchet { ratchet_len } else { 0 }) + sig_len;
+        if packet_data.len() < min_len {
+            return AnnounceValidationResult::Invalid;
+        }
+
+        let public_key = &packet_data[..key_len];
+        let name_hash = &packet_data[key_len..key_len + name_len];
+        let random_hash = &packet_data[key_len + name_len..key_len + name_len + rnd_len];
+        let (ratchet, sig_start) = if has_ratchet {
+            let rs = key_len + name_len + rnd_len;
+            (&packet_data[rs..rs + ratchet_len], rs + ratchet_len)
+        } else {
+            (&[][..], key_len + name_len + rnd_len)
+        };
+        let signature = &packet_data[sig_start..sig_start + sig_len];
+        let raw_app_data = &packet_data[sig_start + sig_len..];
+
+        // 2. Parse 0xC1 extended payload & validate destination stamp BEFORE Ed25519
+        let mut stamp: Option<Vec<u8>> = None;
+        let mut dst_stamped = false;
+        let mut dst_value: Option<f64> = None;
+        let mut stamp_validated = false;
+        let mut dst_lr_cost: Option<f64> = None;
+        let mut clean_app_data: Option<Vec<u8>> = if raw_app_data.is_empty() {
+            None
+        } else {
+            Some(raw_app_data.to_vec())
+        };
+
+        if stamps_enabled && raw_app_data.len() >= EXTPAYLOADLENGTH {
+            let ext_start = raw_app_data.len() - EXTPAYLOADLENGTH;
+            let ext_payload = &raw_app_data[ext_start..];
+            let ext_marker = ext_payload[0];
+            let _ext_flags = ext_payload[1];
+            let ext_anchor = ext_payload[EXTPAYLOADLENGTH - 1];
+            let ext_extended = (ext_anchor & 0x80) != 0;
+            let ext_lr_cost_i = ext_anchor & 0x7F;
+            let ext_lr_cost_m = ext_payload[EXTPAYLOADLENGTH - 2];
+            let ext_lr_cost = crate::stamps::cost_from_bytes([ext_lr_cost_i, ext_lr_cost_m]);
+            let known_format = !ext_extended && ext_lr_cost <= (crate::stamps::STAMP_COST_CAP as f64);
+
+            if ext_marker == EXTPAYLOADMARKER && known_format {
+                dst_stamped = true;
+                let ext_stamp = &ext_payload[EXTHEADERLENGTH..EXTHEADERLENGTH + STAMPLENGTH];
+
+                // Stack-only 90-byte stamp material: dest_hash(16) || public_key(64) || name_hash(10)
+                let mut material = [0u8; 90];
+                material[0..16].copy_from_slice(destination_hash);
+                material[16..80].copy_from_slice(public_key);
+                material[80..90].copy_from_slice(name_hash);
+
+                let val = crate::stamps::stamp_value(&material, ext_stamp);
+                let valid = crate::stamps::stamp_valid(ext_stamp, required_value, &material);
+                dst_value = Some(val);
+                stamp = Some(ext_stamp.to_vec());
+
+                if valid {
+                    stamp_validated = true;
+                    dst_lr_cost = Some(ext_lr_cost);
+                    let stripped = &raw_app_data[..ext_start];
+                    clean_app_data = if stripped.is_empty() {
+                        None
+                    } else {
+                        Some(stripped.to_vec())
+                    };
+                }
+            }
+        }
+
+        if stamps_enabled && stamps_enforced {
+            if !dst_stamped {
+                if let Some(ph) = packet_hash {
+                    if let Ok(mut caches) = ANNOUNCE_CACHES.lock() {
+                        caches.insert_invalid(ph.to_vec(), CachedInvalidReason::NoStamp);
+                    }
+                }
+                return AnnounceValidationResult::NoStamp;
+            }
+            if !stamp_validated {
+                let val = dst_value.unwrap_or(0.0);
+                if let Some(ph) = packet_hash {
+                    if let Ok(mut caches) = ANNOUNCE_CACHES.lock() {
+                        caches.insert_invalid(ph.to_vec(), CachedInvalidReason::InvalidStamp(val));
+                    }
+                }
+                return AnnounceValidationResult::InvalidStamp {
+                    value: val,
+                    required: required_value,
+                };
+            }
+        }
+
+        // 3. Blackhole check (identity hash = truncated_hash(public_key))
+        let id_hash = truncated_hash(public_key);
+        if !blackholed_identities.is_empty() && blackholed_identities.contains(&id_hash) {
+            if let Some(ph) = packet_hash {
+                if let Ok(mut caches) = ANNOUNCE_CACHES.lock() {
+                    caches.insert_invalid(ph.to_vec(), CachedInvalidReason::Blackholed);
+                }
+            }
+            return AnnounceValidationResult::Blackholed;
+        }
+
+        // 4. Destination hash derivation check BEFORE Ed25519 verify (stack buffer: 26 bytes)
+        let mut hash_material = [0u8; 26];
+        hash_material[0..10].copy_from_slice(name_hash);
+        hash_material[10..26].copy_from_slice(&id_hash);
+        let expected_dest_hash = truncated_hash(&hash_material);
+        if expected_dest_hash.as_slice() != destination_hash {
+            if let Some(ph) = packet_hash {
+                if let Ok(mut caches) = ANNOUNCE_CACHES.lock() {
+                    caches.insert_invalid(ph.to_vec(), CachedInvalidReason::Invalid);
+                }
+            }
+            return AnnounceValidationResult::Invalid;
+        }
+
+        // 5. Known public-key collision check (RNS 1.6.2 Identity.py:648-656)
+        if let Some(existing_pk) = Self::recall_public_key(destination_hash) {
+            if existing_pk.as_slice() != public_key {
+                log(
+                    "Received announce with valid hash but conflicting public key; rejecting.",
+                    crate::LOG_CRITICAL,
+                    false,
+                    false,
+                );
+                if let Some(ph) = packet_hash {
+                    if let Ok(mut caches) = ANNOUNCE_CACHES.lock() {
+                        caches.insert_invalid(ph.to_vec(), CachedInvalidReason::Invalid);
+                    }
+                }
+                return AnnounceValidationResult::Invalid;
+            }
+        }
+
+        // 6. Ed25519 signature verification over raw (pre-strip) signed_data
+        let signing_pub_bytes: [u8; 32] = match public_key[32..64].try_into() {
+            Ok(b) => b,
+            Err(_) => return AnnounceValidationResult::Invalid,
+        };
+        let signing_pub = match Ed25519PublicKey::from_bytes(&signing_pub_bytes) {
+            Ok(pk) => pk,
+            Err(_) => return AnnounceValidationResult::Invalid,
+        };
+        let sig_bytes: [u8; 64] = match signature.try_into() {
+            Ok(b) => b,
+            Err(_) => return AnnounceValidationResult::Invalid,
+        };
+        let sig = match Signature::from_bytes(&sig_bytes) {
+            Ok(s) => s,
+            Err(_) => return AnnounceValidationResult::Invalid,
+        };
+
+        // Single pre-sized buffer for signed_data
+        let mut signed_data = Vec::with_capacity(
+            destination_hash.len() + public_key.len() + name_hash.len() + random_hash.len() + ratchet.len() + raw_app_data.len(),
+        );
+        signed_data.extend_from_slice(destination_hash);
+        signed_data.extend_from_slice(public_key);
+        signed_data.extend_from_slice(name_hash);
+        signed_data.extend_from_slice(random_hash);
+        signed_data.extend_from_slice(ratchet);
+        signed_data.extend_from_slice(raw_app_data);
+
+        if signing_pub.verify(&signed_data, &sig).is_err() {
+            if let Some(ph) = packet_hash {
+                if let Ok(mut caches) = ANNOUNCE_CACHES.lock() {
+                    caches.insert_invalid(ph.to_vec(), CachedInvalidReason::Invalid);
+                }
+            }
+            return AnnounceValidationResult::Invalid;
+        }
+
+        let info = ValidAnnounceInfo {
+            destination_hash: destination_hash.to_vec(),
+            public_key: public_key.to_vec(),
+            name_hash: name_hash.to_vec(),
+            ratchet: if has_ratchet { Some(ratchet.to_vec()) } else { None },
+            app_data: clean_app_data,
+            stamp,
+            stamp_value: dst_value,
+            lr_cost: dst_lr_cost,
+        };
+
+        if let Some(ph) = packet_hash {
+            if let Ok(mut caches) = ANNOUNCE_CACHES.lock() {
+                caches.insert_valid(ph.to_vec(), info.clone());
+            }
+        }
+
+        AnnounceValidationResult::Valid(info)
+    }
+
+    /// Extract clean app_data (stripping valid `0xC1` stamp trailer if present) from raw announce app_data.
+    pub fn strip_announce_ext_payload(
+        destination_hash: &[u8],
+        public_key: &[u8],
+        name_hash: &[u8],
+        raw_app_data: &[u8],
+        required_value: f64,
+    ) -> Option<Vec<u8>> {
+        if raw_app_data.is_empty() {
+            return None;
+        }
+        if raw_app_data.len() >= EXTPAYLOADLENGTH
+            && destination_hash.len() == 16
+            && public_key.len() == 64
+            && name_hash.len() == 10
+        {
+            let ext_start = raw_app_data.len() - EXTPAYLOADLENGTH;
+            let ext_payload = &raw_app_data[ext_start..];
+            let ext_anchor = ext_payload[EXTPAYLOADLENGTH - 1];
+            let ext_extended = (ext_anchor & 0x80) != 0;
+            let ext_lr_cost_i = ext_anchor & 0x7F;
+            let ext_lr_cost_m = ext_payload[EXTPAYLOADLENGTH - 2];
+            let ext_lr_cost = crate::stamps::cost_from_bytes([ext_lr_cost_i, ext_lr_cost_m]);
+            if ext_payload[0] == EXTPAYLOADMARKER
+                && !ext_extended
+                && ext_lr_cost <= (crate::stamps::STAMP_COST_CAP as f64)
+            {
+                let ext_stamp = &ext_payload[EXTHEADERLENGTH..EXTHEADERLENGTH + STAMPLENGTH];
+                let mut material = [0u8; 90];
+                material[0..16].copy_from_slice(destination_hash);
+                material[16..80].copy_from_slice(public_key);
+                material[80..90].copy_from_slice(name_hash);
+                if crate::stamps::stamp_valid(ext_stamp, required_value, &material) {
+                    let stripped = &raw_app_data[..ext_start];
+                    return if stripped.is_empty() {
+                        None
+                    } else {
+                        Some(stripped.to_vec())
+                    };
+                }
+            }
+        }
+        Some(raw_app_data.to_vec())
+    }
     
     /// Validate an announce packet
     pub fn validate_announce(

@@ -2587,7 +2587,7 @@ mod tests {
         unsafe { libc::close(clone_fd); }
 
         // Verify clone is now EBADF
-        let mut buf = [0u8; 16];
+        let buf = [0u8; 16];
         // Deref through ManuallyDrop to get &TcpStream
         let read_result = (&*clone).set_read_timeout(Some(Duration::from_millis(100)));
         eprintln!("phase4: set_read_timeout after close: {:?}", read_result);

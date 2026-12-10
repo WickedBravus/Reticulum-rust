@@ -140,10 +140,10 @@ pub enum AutoCompressOption {
     Limit(usize),
 }
 
-/// `(context, resource_hash)` for every packet `send_control_packet` emitted
-/// on this thread. A Resource under test has no interface to put a packet
-/// on, so this is how a test sees the RESOURCE_ICL/RESOURCE_RCL a cancel
-/// sends. Per-thread, so tests running in parallel do not see each other's.
+// `(context, resource_hash)` for every packet `send_control_packet` emitted
+// on this thread. A Resource under test has no interface to put a packet
+// on, so this is how a test sees the RESOURCE_ICL/RESOURCE_RCL a cancel
+// sends. Per-thread, so tests running in parallel do not see each other's.
 #[cfg(test)]
 thread_local! {
     static SENT_CONTROL_PACKETS: std::cell::RefCell<Vec<(u8, Vec<u8>)>> =

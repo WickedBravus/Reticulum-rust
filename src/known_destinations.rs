@@ -36,37 +36,74 @@ pub(crate) const LEGACY_FILE: &str = "known_destinations";
 /// A destination's stored last-seen time is refreshed at most this often.
 pub(crate) const LAST_SEEN_REFRESH_SECS: u64 = 3600;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct KnownDestination {
     pub public_key: Vec<u8>,
     pub app_data: Option<Vec<u8>>,
     /// Unix seconds this destination was last announced, as stored (so
     /// accurate to [`LAST_SEEN_REFRESH_SECS`]).
     pub last_seen: u64,
+    /// Destination announce stamp (14 bytes) from RNS 1.6.x extended payload.
+    pub stamp: Option<Vec<u8>>,
+    /// Evaluated fractional stamp value (`0.0` if unstamped).
+    pub stamp_value: f64,
+    /// Link request stamp cost announced by this destination, if any.
+    pub lr_cost: Option<f64>,
 }
 
 /// What an announce of `public_key` (with `app_data`, when it carried any)
 /// makes of `existing`: the entry to store, or None when storage already
 /// holds it. An announce without app data keeps the app data known.
+#[cfg(test)]
 pub(crate) fn merge(
     existing: Option<&KnownDestination>,
     public_key: &[u8],
     app_data: Option<Vec<u8>>,
     now: u64,
 ) -> Option<KnownDestination> {
+    merge_with_stamp(existing, public_key, app_data, None, 0.0, None, now)
+}
+
+/// 1.6.2 merge preserving stamp metadata (`stamp`, `stamp_value`, `lr_cost`).
+pub(crate) fn merge_with_stamp(
+    existing: Option<&KnownDestination>,
+    public_key: &[u8],
+    app_data: Option<Vec<u8>>,
+    stamp: Option<Vec<u8>>,
+    stamp_value: f64,
+    lr_cost: Option<f64>,
+    now: u64,
+) -> Option<KnownDestination> {
     let Some(existing) = existing else {
-        return Some(KnownDestination { public_key: public_key.to_vec(), app_data, last_seen: now });
+        return Some(KnownDestination {
+            public_key: public_key.to_vec(),
+            app_data,
+            last_seen: now,
+            stamp,
+            stamp_value,
+            lr_cost,
+        });
     };
     let key_changed = existing.public_key != public_key;
     let app_data_changed = app_data.is_some() && existing.app_data != app_data;
+    let stamp_changed = stamp.is_some() && existing.stamp != stamp;
+    let lr_cost_changed = lr_cost.is_some() && existing.lr_cost != lr_cost;
     let stale = now.saturating_sub(existing.last_seen) >= LAST_SEEN_REFRESH_SECS;
-    if !(key_changed || app_data_changed || stale) {
+    if !(key_changed || app_data_changed || stamp_changed || lr_cost_changed || stale) {
         return None;
     }
+    let has_stamp = stamp.is_some();
     Some(KnownDestination {
         public_key: public_key.to_vec(),
         app_data: if app_data.is_some() { app_data } else { existing.app_data.clone() },
         last_seen: now,
+        stamp: if has_stamp { stamp } else { existing.stamp.clone() },
+        stamp_value: if has_stamp || stamp_value > 0.0 {
+            stamp_value
+        } else {
+            existing.stamp_value
+        },
+        lr_cost: if lr_cost.is_some() { lr_cost } else { existing.lr_cost },
     })
 }
 
@@ -116,14 +153,26 @@ impl KnownDestinationStore {
         conn.query_row("PRAGMA journal_mode=WAL", [], |_| Ok(())).map_err(|e| e.to_string())?;
         conn.execute_batch(
             "PRAGMA synchronous=NORMAL;
+             PRAGMA cache_size=-1024;
+             PRAGMA wal_autocheckpoint=256;
              CREATE TABLE IF NOT EXISTS known_destinations (
                  destination_hash BLOB PRIMARY KEY NOT NULL,
                  public_key       BLOB NOT NULL,
                  app_data         BLOB,
-                 last_seen        INTEGER NOT NULL
+                 last_seen        INTEGER NOT NULL,
+                 stamp            BLOB,
+                 stamp_value      REAL NOT NULL DEFAULT 0.0,
+                 lr_cost          REAL
              ) WITHOUT ROWID;",
         )
         .map_err(|e| e.to_string())?;
+        // Non-destructive migration for pre-1.6.2 databases.
+        let _ = conn.execute("ALTER TABLE known_destinations ADD COLUMN stamp BLOB", []);
+        let _ = conn.execute(
+            "ALTER TABLE known_destinations ADD COLUMN stamp_value REAL NOT NULL DEFAULT 0.0",
+            [],
+        );
+        let _ = conn.execute("ALTER TABLE known_destinations ADD COLUMN lr_cost REAL", []);
         // A file that is not a database fails here, not on first use.
         conn.query_row("SELECT count(*) FROM known_destinations", [], |_| Ok(()))
             .map_err(|e| e.to_string())?;
@@ -133,7 +182,10 @@ impl KnownDestinationStore {
     fn load_all(&self) -> Result<HashMap<Vec<u8>, KnownDestination>, String> {
         let mut stmt = self
             .conn
-            .prepare("SELECT destination_hash, public_key, app_data, last_seen FROM known_destinations")
+            .prepare(
+                "SELECT destination_hash, public_key, app_data, last_seen, stamp, stamp_value, lr_cost
+                 FROM known_destinations",
+            )
             .map_err(|e| e.to_string())?;
         let rows = stmt
             .query_map([], |row| {
@@ -143,6 +195,9 @@ impl KnownDestinationStore {
                         public_key: row.get(1)?,
                         app_data: row.get(2)?,
                         last_seen: row.get::<_, i64>(3)?.max(0) as u64,
+                        stamp: row.get(4)?,
+                        stamp_value: row.get::<_, Option<f64>>(5)?.unwrap_or(0.0),
+                        lr_cost: row.get(6)?,
                     },
                 ))
             })
@@ -154,13 +209,24 @@ impl KnownDestinationStore {
     pub fn put(&self, destination_hash: &[u8], entry: &KnownDestination) -> Result<(), String> {
         self.conn
             .execute(
-                "INSERT INTO known_destinations (destination_hash, public_key, app_data, last_seen)
-                 VALUES (?1, ?2, ?3, ?4)
+                "INSERT INTO known_destinations (destination_hash, public_key, app_data, last_seen, stamp, stamp_value, lr_cost)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
                  ON CONFLICT(destination_hash) DO UPDATE SET
-                     public_key = excluded.public_key,
-                     app_data   = excluded.app_data,
-                     last_seen  = excluded.last_seen",
-                params![destination_hash, entry.public_key, entry.app_data, entry.last_seen as i64],
+                     public_key  = excluded.public_key,
+                     app_data    = excluded.app_data,
+                     last_seen   = excluded.last_seen,
+                     stamp       = excluded.stamp,
+                     stamp_value = excluded.stamp_value,
+                     lr_cost     = excluded.lr_cost",
+                params![
+                    destination_hash,
+                    entry.public_key,
+                    entry.app_data,
+                    entry.last_seen as i64,
+                    entry.stamp,
+                    entry.stamp_value,
+                    entry.lr_cost
+                ],
             )
             .map(|_| ())
             .map_err(|e| e.to_string())
@@ -314,7 +380,14 @@ mod tests {
     }
 
     fn entry(key: u8, app_data: Option<&[u8]>, last_seen: u64) -> KnownDestination {
-        KnownDestination { public_key: vec![key; 64], app_data: app_data.map(|a| a.to_vec()), last_seen }
+        KnownDestination {
+            public_key: vec![key; 64],
+            app_data: app_data.map(|a| a.to_vec()),
+            last_seen,
+            stamp: None,
+            stamp_value: 0.0,
+            lr_cost: None,
+        }
     }
 
     fn files_starting(dir: &Path, prefix: &str) -> Vec<PathBuf> {

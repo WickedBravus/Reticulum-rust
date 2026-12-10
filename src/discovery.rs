@@ -42,10 +42,17 @@ use crate::identity::{self, Identity};
 use crate::interfaces::interface::InterfaceMode;
 use crate::interfaces::tcp_interface::TcpClientInterface;
 use crate::lxstamper::LXStamper;
+use crate::stamps;
+
+pub const IMPLEMENTATION_NAME: &str = "RNS";
 
 // Discovery field identifiers
 pub const NAME: u8 = 0xFF;
 pub const TRANSPORT_ID: u8 = 0xFE;
+pub const TRANSPORT_IMPL: u8 = 0xFD;
+pub const TRANSPORT_VERS: u8 = 0xFC;
+pub const DST_COST: u8 = 0xFB;
+pub const PR_COST: u8 = 0xFA;
 pub const INTERFACE_TYPE: u8 = 0x00;
 pub const TRANSPORT: u8 = 0x01;
 pub const REACHABLE_ON: u8 = 0x02;
@@ -212,7 +219,8 @@ pub struct InterfaceAnnouncer {
 impl InterfaceAnnouncer {
     pub const JOB_INTERVAL: u64 = 60;
     pub const DEFAULT_STAMP_VALUE: u32 = 16;
-    pub const WORKBLOCK_EXPAND_ROUNDS: u32 = 20;
+    pub const WORKBLOCK_EXPAND_ROUNDS: u32 = 0;
+    pub const WORKBLOCK_EXPAND_ROUNDS_LEGACY: u32 = 20;
     
     pub const DISCOVERABLE_INTERFACE_TYPES: &'static [&'static str] = &[
         "BackboneInterface",
@@ -493,16 +501,16 @@ impl InterfaceAnnouncer {
                 cached_stamp.clone()
             } else {
                 drop(cache);
-                // Generate LXMF proof-of-work stamp. A cancelled or timed-out
-                // search yields None; announcing without a stamp is better than
-                // announcing one that fails our own validator, so skip the
-                // announce entirely this round.
-                let (generated_stamp, _value) = LXStamper::generate_stamp(
+                // RNS 1.6.2: Generate universal proof-of-work stamp (expand_rounds=0 by default).
+                let (generated_stamp, _value, _rounds) = stamps::generate_stamp_with_options(
                     &infohash,
-                    stamp_value,
-                    Self::WORKBLOCK_EXPAND_ROUNDS
-                );
-                let generated_stamp = generated_stamp?;
+                    stamp_value as f64,
+                    Self::WORKBLOCK_EXPAND_ROUNDS as usize,
+                    stamps::STAMP_SIZE,
+                    None,
+                    None,
+                    None,
+                )?;
                 let mut cache = stamp_cache.lock().unwrap();
                 cache.insert(infohash.clone(), generated_stamp.clone());
                 generated_stamp
@@ -634,6 +642,11 @@ impl InterfaceAnnounceHandler {
         let mut app_data = app_data[1..].to_vec();
         let encrypted = (flags & Self::FLAG_ENCRYPTED) != 0;
         let fullhash = identity::full_hash(&app_data);
+        let hops = crate::transport::Transport::hops_to(destination_hash) as u32;
+        if hops > (crate::transport::PATHFINDER_M as u32).saturating_sub(1) {
+            log("Ignored discovered interface with invalid hop count", LOG_EXTREME, false, false);
+            return Ok(());
+        }
 
         if self.invalid_cache.lock().unwrap().contains(&fullhash) {
             log("Ignored previously discovered interface with insufficient stamp value", LOG_EXTREME, false, false);
@@ -666,16 +679,27 @@ impl InterfaceAnnounceHandler {
                     }
                 };
 
-                if app_data.len() < LXStamper::STAMP_SIZE {
+                if app_data.len() < stamps::STAMP_SIZE {
                     return Err("announce data is shorter than a stamp".to_string());
                 }
-                let split = app_data.len() - LXStamper::STAMP_SIZE;
+                let split = app_data.len() - stamps::STAMP_SIZE;
                 let stamp = app_data[split..].to_vec();
                 let packed = app_data[..split].to_vec();
                 let infohash = identity::full_hash(&packed);
-                let workblock = LXStamper::stamp_workblock(&infohash, InterfaceAnnouncer::WORKBLOCK_EXPAND_ROUNDS);
-                let value = LXStamper::stamp_value(&workblock, &stamp);
-                let valid = LXStamper::stamp_valid(&stamp, self.required_value, &workblock);
+                let req = self.required_value as f64;
+
+                // RNS 1.6.2 transitory mechanism: verify universal non-expanded workblock
+                // (expand_rounds=0) first, then fall back to legacy expanded workblock (20).
+                let workblock_ne = stamps::stamp_workblock(&infohash, InterfaceAnnouncer::WORKBLOCK_EXPAND_ROUNDS as usize);
+                let (valid, value_f64) = if stamps::stamp_valid(&stamp, req, &workblock_ne) {
+                    (true, stamps::stamp_value(&workblock_ne, &stamp))
+                } else {
+                    let workblock_legacy = stamps::stamp_workblock(&infohash, InterfaceAnnouncer::WORKBLOCK_EXPAND_ROUNDS_LEGACY as usize);
+                    let v = stamps::stamp_value(&workblock_legacy, &stamp);
+                    let ok = stamps::stamp_valid(&stamp, req, &workblock_legacy);
+                    (ok, v)
+                };
+                let value = value_f64.floor().max(0.0) as u32;
                 let check = StampCheck { valid, value, packed, stamp };
                 self.valid_cache.lock().unwrap().insert(fullhash.clone(), check.clone());
                 check
@@ -683,16 +707,11 @@ impl InterfaceAnnounceHandler {
         };
 
         if !check.valid {
-            // RNS.Discovery on the Python side validates these with
-            // LXMF.LXStamper, so this path is a direct interop surface. Call out
-            // the pre-parity workblock by name: while it was in use, every
-            // announce exchanged with a reference node failed here, in both
-            // directions, and looked indistinguishable from an empty network.
             let infohash = identity::full_hash(&check.packed);
             if LXStamper::is_legacy_stamp(&infohash, &check.stamp, self.required_value,
-                                          InterfaceAnnouncer::WORKBLOCK_EXPAND_ROUNDS) {
+                                          InterfaceAnnouncer::WORKBLOCK_EXPAND_ROUNDS_LEGACY) {
                 log("Ignored discovered interface: announcer is using the pre-parity stamp \
-                     workblock (iterated digest instead of LXMF HKDF expansion)",
+                     workblock (iterated digest instead of HKDF/universal workblock)",
                     LOG_WARNING, false, false);
             } else {
                 log(&format!("Ignored discovered interface with insufficient stamp value {}", check.value),
@@ -703,11 +722,6 @@ impl InterfaceAnnounceHandler {
             while invalid.len() > Self::INVALID_CACHE_MAX {
                 invalid.pop_front();
             }
-            return Ok(());
-        }
-
-        if check.value < self.required_value {
-            log(&format!("Ignored discovered interface with stamp value {}", check.value), LOG_DEBUG, false, false);
             return Ok(());
         }
 

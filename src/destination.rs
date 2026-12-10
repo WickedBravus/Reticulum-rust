@@ -116,6 +116,19 @@ pub struct SharedRatchetState {
 	generation: u64,
 }
 
+/// Stamp and announce-timebase state shared across clones of a `Destination`.
+/// Ensures a destination's one-time PoW stamp is generated at most once and
+/// timebase-equivalent announce throttling coordinates across all clones.
+#[derive(Default)]
+pub struct SharedStampState {
+	pub stamp: Option<Vec<u8>>,
+	pub stamp_value: Option<f64>,
+	pub target_value: Option<f64>,
+	pub link_cost: Option<f64>,
+	pub announce_timebase: u64,
+	pub timebase_deferred_waiting: bool,
+}
+
 // Ratchet settings
 pub const RATCHET_COUNT: usize = 512;
 pub const RATCHET_INTERVAL: u64 = 30 * 60; // 30 minutes in seconds
@@ -260,6 +273,10 @@ pub struct Destination {
 	// GROUP destination fields
 	pub prv_bytes: Option<Vec<u8>>,  // Symmetric key for GROUP destinations
 	pub token: Arc<Mutex<Option<Token>>>,  // Token for GROUP encryption
+	// 1.6.2 stamp & announce timebase state (shared across clones)
+	pub stamp: Option<Vec<u8>>,
+	pub stamp_value: Option<f64>,
+	pub stamp_shared: Arc<Mutex<SharedStampState>>,
 }
 
 impl Clone for Destination {
@@ -297,6 +314,9 @@ impl Clone for Destination {
 			links: self.links.clone(),
 			prv_bytes: self.prv_bytes.clone(),
 			token: Arc::clone(&self.token),
+			stamp: self.stamp.clone(),
+			stamp_value: self.stamp_value,
+			stamp_shared: Arc::clone(&self.stamp_shared),
 		}
 	}
 }
@@ -350,6 +370,9 @@ impl Default for Destination {
 			links: Vec::new(),
 			prv_bytes: None,
 			token: Arc::new(Mutex::new(None)),
+			stamp: None,
+			stamp_value: None,
+			stamp_shared: Arc::new(Mutex::new(SharedStampState::default())),
 		}
 	}
 }
@@ -411,6 +434,17 @@ impl Destination {
 		let aspect_strs: Vec<&str> = aspects.iter().map(|s| s.as_str()).collect();
 		let identity_bytes = identity.and_then(|i| i.hash.as_ref().map(|h| h.as_slice()));
 		Self::hash(identity_bytes, &app_name, &aspect_strs)
+	}
+
+	/// Compute the 10-byte `name_hash` of a full destination type string
+	/// (`"app_name"` or `"app_name.aspect1.aspect2"`), matching
+	/// `RNS/Destination.py` `Destination.name_hash` (1.6.2).
+	pub fn name_hash_from_full_name(full_name: &str) -> Vec<u8> {
+		let (app_name, aspects) = Self::app_and_aspects_from_name(full_name);
+		let aspect_strs: Vec<&str> = aspects.iter().map(|s| s.as_str()).collect();
+		let expanded = Self::expand_name(None, &app_name, &aspect_strs);
+		let digest = full_hash(expanded.as_bytes());
+		digest[..crate::identity::NAME_HASH_LENGTH / 8].to_vec()
 	}
 
 	/// Resolve a destination hash to a fully constructed outbound `Destination`.
@@ -550,6 +584,9 @@ impl Destination {
 			links: Vec::new(),
 			prv_bytes: None,
 			token: Arc::new(Mutex::new(None)),
+			stamp: None,
+			stamp_value: None,
+			stamp_shared: Arc::new(Mutex::new(SharedStampState::default())),
 		})
 	}
 
@@ -615,6 +652,36 @@ impl Destination {
 		let hash = Self::hash(identity_hash.as_deref(), &app_name, &aspect_strs);
 		let hexhash = hash.iter().map(|b| format!("{:02x}", b)).collect::<Vec<_>>().join("");
 		
+		// Load existing persisted destination stamp if available (RNS 1.6.2)
+		let mut loaded_stamp: Option<Vec<u8>> = None;
+		let mut loaded_stamp_value: Option<f64> = None;
+		if dest_type == DestinationType::Single && crate::transport::Transport::stamp_destinations() {
+			if let Some(ref id) = identity {
+				if id.get_private_key().is_ok() {
+					if let Ok(pub_key) = id.get_public_key() {
+						let mut mat = Vec::with_capacity(hash.len() + pub_key.len() + name_hash.len());
+						mat.extend_from_slice(&hash);
+						mat.extend_from_slice(&pub_key);
+						mat.extend_from_slice(&name_hash);
+						let min_cost = crate::transport::Transport::destination_cost();
+						if let Some((s, v)) = crate::stamps::load_destination_stamp(&hash, &mat, min_cost) {
+							loaded_stamp = Some(s);
+							loaded_stamp_value = Some(v);
+						}
+					}
+				}
+			}
+		}
+
+		let stamp_shared = Arc::new(Mutex::new(SharedStampState {
+			stamp: loaded_stamp.clone(),
+			stamp_value: loaded_stamp_value,
+			target_value: None,
+			link_cost: None,
+			announce_timebase: 0,
+			timebase_deferred_waiting: false,
+		}));
+
 		Ok(Destination {
 			hash,
 			hexhash,
@@ -648,7 +715,131 @@ impl Destination {
 			links: Vec::new(),
 			prv_bytes: None,
 			token: Arc::new(Mutex::new(None)),
+			stamp: loaded_stamp,
+			stamp_value: loaded_stamp_value,
+			stamp_shared,
 		})
+	}
+
+	/// Destination stamp material: `dest_hash || identity_public_key || name_hash` (90 bytes).
+	pub fn stamp_material(&self) -> Result<Vec<u8>, String> {
+		let identity = self.identity.as_ref()
+			.ok_or("Cannot compute stamp material without identity")?;
+		let pub_key = identity.get_public_key()?;
+		let mut material = Vec::with_capacity(self.hash.len() + pub_key.len() + self.name_hash.len());
+		material.extend_from_slice(&self.hash);
+		material.extend_from_slice(&pub_key);
+		material.extend_from_slice(&self.name_hash);
+		Ok(material)
+	}
+
+	/// Extended announce payload flags byte (0x00 in RNS 1.6.2).
+	#[inline]
+	pub fn get_ext_flags(&self) -> u8 {
+		0x00
+	}
+
+	/// Target destination stamp value, clamped to `[Transport::destination_value(), STAMP_COST_CAP]`.
+	pub fn target_value(&self) -> f64 {
+		let floor = crate::transport::Transport::destination_value();
+		let cap = crate::transport::STAMP_COST_CAP;
+		let configured = self
+			.stamp_shared
+			.lock()
+			.unwrap_or_else(|e| e.into_inner())
+			.target_value
+			.unwrap_or(floor);
+		configured.max(floor).min(cap)
+	}
+
+	/// Set the target stamp value for this destination (RNS 1.6.2 `Destination.set_value`).
+	pub fn set_value(&mut self, value: f64) {
+		let floor = crate::transport::Transport::destination_value();
+		let cap = crate::transport::STAMP_COST_CAP;
+		let clamped = value.max(floor).min(cap);
+		let mut shared = self.stamp_shared.lock().unwrap_or_else(|e| e.into_inner());
+		shared.target_value = Some(clamped);
+	}
+
+	/// Set the required link request stamp cost for this destination (0 disables).
+	pub fn set_link_cost(&mut self, cost: f64) {
+		let cap = crate::transport::LINK_COST_CAP;
+		let clamped = cost.max(0.0).min(cap);
+		let mut shared = self.stamp_shared.lock().unwrap_or_else(|e| e.into_inner());
+		shared.link_cost = Some(clamped);
+	}
+
+	/// Announced link request stamp cost for this destination, or `Transport::lr_cost()` if unset.
+	pub fn get_link_cost(&self) -> f64 {
+		let cost = self
+			.stamp_shared
+			.lock()
+			.unwrap_or_else(|e| e.into_inner())
+			.link_cost
+			.unwrap_or_else(crate::transport::Transport::lr_cost);
+		cost.max(0.0).min(crate::transport::STAMP_COST_CAP)
+	}
+
+	/// Ensure a valid destination stamp meeting `target_value()` exists, loading
+	/// from disk or generating and atomically persisting a new one if needed.
+	pub fn ensure_stamp(&mut self) -> Result<Vec<u8>, String> {
+		let target = self.target_value();
+		let min_val = crate::stamps::quantize_cost(target);
+		let material = self.stamp_material()?;
+
+		let mut shared = self.stamp_shared.lock().unwrap_or_else(|e| e.into_inner());
+		if let (Some(ref s), Some(v)) = (&shared.stamp, shared.stamp_value) {
+			if s.len() == crate::identity::STAMPLENGTH && v >= min_val {
+				self.stamp = Some(s.clone());
+				self.stamp_value = Some(v);
+				return Ok(s.clone());
+			}
+		}
+
+		// Try persisted .dstamp file first
+		if let Some((s, v)) = crate::stamps::load_destination_stamp(&self.hash, &material, target) {
+			shared.stamp = Some(s.clone());
+			shared.stamp_value = Some(v);
+			self.stamp = Some(s.clone());
+			self.stamp_value = Some(v);
+			return Ok(s);
+		}
+
+		// Generate new universal destination stamp (expand_rounds=0, size=14)
+		let (stamp, value, _rounds) = crate::stamps::generate_stamp_with_options(
+			&material,
+			target,
+			0,
+			crate::identity::STAMPLENGTH,
+			None,
+			None,
+			None,
+		)
+		.ok_or_else(|| {
+			format!(
+				"Destination stamp generation for {} failed or was aborted",
+				crate::prettyhexrep(&self.hash)
+			)
+		})?;
+		if !crate::stamps::store_destination_stamp(&self.hash, &stamp, value) {
+			crate::log(
+				&format!("Could not persist destination stamp for {}", self.hexhash),
+				crate::LOG_WARNING,
+				false,
+				false,
+			);
+		}
+		shared.stamp = Some(stamp.clone());
+		shared.stamp_value = Some(value);
+		self.stamp = Some(stamp.clone());
+		self.stamp_value = Some(value);
+		crate::log(
+			&format!("Generated and persisted stamp with value {:.2} for {}", value, self.hexhash),
+			crate::LOG_DEBUG,
+			false,
+			false,
+		);
+		Ok(stamp)
 	}
 	
 	/// Check if destination accepts link requests
@@ -761,6 +952,14 @@ impl Destination {
 	
 	/// Announce this destination on the network
 	/// Only SINGLE destinations with IN direction can be announced
+	/// Test-only helper to reset the 1.6.2 same-second announce timebase tracker.
+	#[cfg(test)]
+	pub fn reset_announce_timebase_for_test(&self) {
+		let mut shared = self.stamp_shared.lock().unwrap_or_else(|e| e.into_inner());
+		shared.announce_timebase = 0;
+		shared.timebase_deferred_waiting = false;
+	}
+
 	pub fn announce(
 		&mut self,
 		app_data: Option<&[u8]>,
@@ -776,44 +975,103 @@ impl Destination {
 		if self.direction != Direction::IN {
 			return Err("Only IN destination types can be announced".to_string());
 		}
-		
+
 		// Clean up stale path responses (older than PR_TAG_WINDOW seconds)
 		let now = SystemTime::now()
 			.duration_since(UNIX_EPOCH)
 			.map(|d| d.as_secs())
 			.unwrap_or(0);
-		
-		self.path_responses.retain(|_, (timestamp, _)| now - *timestamp < PR_TAG_WINDOW);
-		
+
+		// RNS 1.6.2: Throttle and deduplicate timebase-equivalent local announce emissions.
+		if !path_response && send {
+			let mut shared = self.stamp_shared.lock().unwrap_or_else(|e| e.into_inner());
+			if now <= shared.announce_timebase {
+				if shared.timebase_deferred_waiting {
+					crate::log(
+						&format!(
+							"Timebase-equivalent announce emission with already deferred announce attempted on {}, dropping",
+							self.hexhash
+						),
+						crate::LOG_WARNING,
+						false,
+						false,
+					);
+				} else {
+					crate::log(
+						&format!(
+							"Timebase-equivalent announce emission attempted on {}, deferring",
+							self.hexhash
+						),
+						crate::LOG_DEBUG,
+						false,
+						false,
+					);
+					shared.timebase_deferred_waiting = true;
+					drop(shared);
+					let mut dest_clone = self.clone();
+					let app_data_owned = app_data.map(|d| d.to_vec());
+					let attached_clone = attached_interface.clone();
+					let tag_clone = tag.clone();
+					thread::spawn(move || {
+						struct ResetFlag(Arc<Mutex<SharedStampState>>);
+						impl Drop for ResetFlag {
+							fn drop(&mut self) {
+								self.0.lock().unwrap_or_else(|e| e.into_inner()).timebase_deferred_waiting = false;
+							}
+						}
+						let _guard = ResetFlag(Arc::clone(&dest_clone.stamp_shared));
+						thread::sleep(std::time::Duration::from_millis(2500));
+						if let Err(e) = dest_clone.announce(
+							app_data_owned.as_deref(),
+							path_response,
+							attached_clone,
+							tag_clone,
+							true,
+						) {
+							crate::log(
+								&format!("Error while processing timebase-deferred announce: {}", e),
+								crate::LOG_ERROR,
+								false,
+								false,
+							);
+						}
+					});
+				}
+				return Ok(None);
+			}
+		}
+
+		self.path_responses.retain(|_, (timestamp, _)| now.saturating_sub(*timestamp) < PR_TAG_WINDOW);
+
 		// Check for cached announce data if this is a path response with a tag
 		let announce_data = if path_response && tag.is_some() {
 			if let Some(cached) = tag.as_ref().and_then(|t| self.path_responses.get(t)) {
-				// Use cached announce data
-				crate::log(&format!("Using cached announce data for answering path request with tag {}", 
-					crate::hexrep(tag.as_ref().unwrap(), true)), crate::LOG_EXTREME, false, false);
+				crate::log(
+					&format!(
+						"Using cached announce data for answering path request with tag {}",
+						crate::hexrep(tag.as_ref().map(|v| v.as_slice()).unwrap_or(&[]), true)
+					),
+					crate::LOG_EXTREME,
+					false,
+					false,
+				);
 				cached.1.clone()
 			} else {
-				// Generate new announce data
 				self.generate_announce_data(app_data, now, tag.clone())?
 			}
 		} else {
-			// Always generate new announce data for non-path-response announces
 			self.generate_announce_data(app_data, now, tag.clone())?
 		};
-		
+
 		// Determine context and context_flag
 		let identity = self.identity.as_ref()
 			.ok_or("Cannot announce destination without identity")?;
 		let _public_key = identity.get_public_key()?;
-		
+
 		let context = if path_response { PATHRESPONSE } else { NONE };
-		// The context_flag indicates whether the announce contains a ratchet.
-		// We must check the ratchets field directly rather than inferring
-		// from announce_data length, because app_data can also increase
-		// the length and would be misidentified as a ratchet.
 		let has_ratchet = self.ratchets.as_ref().map_or(false, |r| !r.is_empty());
 		let context_flag = if has_ratchet { FLAG_SET } else { FLAG_UNSET };
-		
+
 		// Create announce packet
 		let mut packet = Packet::new(
 			Some(self.clone()),
@@ -827,7 +1085,7 @@ impl Destination {
 			false, // create_receipt
 			context_flag,
 		);
-		
+
 		// Send or return the packet
 		if send {
 			packet.send()?;
@@ -836,7 +1094,7 @@ impl Destination {
 			Ok(Some(packet))
 		}
 	}
-	
+
 	/// Generate announce data (helper for announce method)
 	fn generate_announce_data(
 		&mut self,
@@ -845,22 +1103,21 @@ impl Destination {
 		tag: Option<Vec<u8>>,
 	) -> Result<Vec<u8>, String> {
 		// Determine app data to include
-		let announce_app_data = if let Some(data) = app_data {
+		let mut announce_app_data = if let Some(data) = app_data {
 			data.to_vec()
 		} else if let Some(default_data) = &self.default_app_data {
 			default_data.clone()
 		} else {
 			Vec::new()
 		};
-		
+
 		// Build announce data
-		// Format: public_key + name_hash + random_hash + ratchet + signature + app_data
+		// Format: public_key + name_hash + random_hash + ratchet + signature + app_data(+ext_payload)
 		let mut ratchet_bytes = Vec::new();
-		
+
 		// Rotate ratchets if enabled
 		if self.ratchets.is_some() {
 			self.rotate_ratchets()?;
-			// Get the latest ratchet public bytes
 			if let Some(ratchets) = &self.ratchets {
 				if !ratchets.is_empty() {
 					ratchet_bytes = crate::identity::Identity::ratchet_public_bytes(&ratchets[0])?;
@@ -868,19 +1125,50 @@ impl Destination {
 				}
 			}
 		}
-		
+
+		// RNS 1.6.2: Embed destination stamp + link request cost trailer before signing.
+		if crate::transport::Transport::stamp_destinations() {
+			let stamp = self.ensure_stamp()?;
+			let cost_bytes = crate::stamps::cost_to_bytes(self.get_link_cost());
+			let mut ext_payload = [0u8; crate::identity::EXTPAYLOADLENGTH];
+			ext_payload[0] = crate::identity::EXTPAYLOADMARKER;
+			ext_payload[1] = self.get_ext_flags();
+			ext_payload[2..2 + crate::identity::STAMPLENGTH].copy_from_slice(&stamp);
+			ext_payload[16] = cost_bytes[1];
+			ext_payload[17] = cost_bytes[0];
+			announce_app_data.extend_from_slice(&ext_payload);
+		}
+
 		let identity = self.identity.as_ref()
 			.ok_or("Cannot announce destination without identity")?;
 		let public_key = identity.get_public_key()?;
-		
+
+		// Record announce timebase (after stamp generation so timebase reflects emission second)
+		let emit_now = SystemTime::now()
+			.duration_since(UNIX_EPOCH)
+			.map(|d| d.as_secs())
+			.unwrap_or(now);
+		{
+			let mut shared = self.stamp_shared.lock().unwrap_or_else(|e| e.into_inner());
+			shared.announce_timebase = emit_now;
+		}
+
 		// Generate random hash: 5 random bytes + 5 bytes timestamp
 		let random_bytes = crate::identity::get_random_hash();
-		let mut random_hash = random_bytes[..5].to_vec();
-		let timestamp_bytes = (now as u64).to_be_bytes();
-		random_hash.extend_from_slice(&timestamp_bytes[3..8]); // Last 5 bytes
-		
+		let mut random_hash = [0u8; 10];
+		random_hash[..5].copy_from_slice(&random_bytes[..5]);
+		let timestamp_bytes = emit_now.to_be_bytes();
+		random_hash[5..10].copy_from_slice(&timestamp_bytes[3..8]);
+
 		// Build signed_data: hash + public_key + name_hash + random_hash + ratchet + app_data
-		let mut signed_data = Vec::new();
+		let mut signed_data = Vec::with_capacity(
+			self.hash.len()
+				+ public_key.len()
+				+ self.name_hash.len()
+				+ 10
+				+ ratchet_bytes.len()
+				+ announce_app_data.len(),
+		);
 		signed_data.extend_from_slice(&self.hash);
 		signed_data.extend_from_slice(&public_key);
 		signed_data.extend_from_slice(&self.name_hash);
@@ -889,12 +1177,19 @@ impl Destination {
 		if !announce_app_data.is_empty() {
 			signed_data.extend_from_slice(&announce_app_data);
 		}
-		
+
 		// Sign the data
 		let signature = identity.sign(&signed_data);
 
 		// Build announce_data: public_key + name_hash + random_hash + ratchet + signature + app_data
-		let mut announce_data = Vec::new();
+		let mut announce_data = Vec::with_capacity(
+			public_key.len()
+				+ self.name_hash.len()
+				+ 10
+				+ ratchet_bytes.len()
+				+ signature.len()
+				+ announce_app_data.len(),
+		);
 		announce_data.extend_from_slice(&public_key);
 		announce_data.extend_from_slice(&self.name_hash);
 		announce_data.extend_from_slice(&random_hash);
@@ -903,12 +1198,12 @@ impl Destination {
 		if !announce_app_data.is_empty() {
 			announce_data.extend_from_slice(&announce_app_data);
 		}
-		
+
 		// Cache the announce data with tag
 		if let Some(tag_bytes) = tag {
-			self.path_responses.insert(tag_bytes, (now, announce_data.clone()));
+			self.path_responses.insert(tag_bytes, (emit_now, announce_data.clone()));
 		}
-		
+
 		Ok(announce_data)
 	}
 	
@@ -1692,6 +1987,7 @@ mod tests {
 
 	/// Build (never send) an announce and return its announce data.
 	fn announce_data(destination: &mut Destination) -> Vec<u8> {
+		let _stamp_guard = crate::transport::TestStampGuard::legacy_disabled();
 		destination
 			.announce(None, false, None, None, false)
 			.expect("announce")

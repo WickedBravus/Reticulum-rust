@@ -984,6 +984,72 @@ impl Reticulum {
             );
         }
 
+        // ── RNS 1.6.2 [filter] section ──────────────────────────────────
+        if let Some(filter) = self.config.get_section("filter") {
+            if let Some(v) = filter.get_bool("required_only") {
+                crate::transport::Transport::set_required_destinations_only(v);
+            }
+            if let Some(entries) = filter.get_list("ignored_types") {
+                for entry in entries {
+                    crate::transport::Transport::block_destination_type(&entry);
+                }
+            }
+            if let Some(entries) = filter.get_list("allowed_types") {
+                for entry in entries {
+                    crate::transport::Transport::allow_destination_type(&entry);
+                }
+            }
+            if let Some(v) = filter.get_int("hop_limiter") {
+                let clamped = v.clamp(0, crate::transport::PATHFINDER_M as i64) as u8;
+                crate::transport::Transport::set_hop_limiter(clamped);
+            }
+        }
+
+        // ── RNS 1.6.2 [stamps] section ──────────────────────────────────
+        // Note: 1.6.2 defaults have generation AND enforcement ON by default;
+        // explicit boolean values in [stamps] can override them either way.
+        if let Some(stamps) = self.config.get_section("stamps") {
+            if let Some(v) = stamps.get_bool("enforce_stamps") {
+                crate::transport::Transport::set_stamps_enforced(v);
+                crate::transport::Transport::set_lr_stamps_enforced(v);
+            }
+            if let Some(v) = stamps.get_bool("stamp_destinations") {
+                crate::transport::Transport::set_stamp_destinations(v);
+            }
+            if let Some(v) = stamps.get_bool("stamp_prs") {
+                crate::transport::Transport::set_stamp_prs(v);
+            }
+            if let Some(v) = stamps.get_bool("always_stamp_lrs") {
+                crate::transport::Transport::set_always_stamp_lrs(v);
+            }
+            if let Some(v) = stamps.get_float("destination_cost") {
+                crate::transport::Transport::set_destination_cost(v);
+            }
+            if let Some(v) = stamps.get_float("destination_value") {
+                crate::transport::Transport::set_destination_value(v);
+            }
+            if let Some(v) = stamps.get_float("pr_cost") {
+                crate::transport::Transport::set_pr_cost(v);
+            }
+            if let Some(v) = stamps.get_float("pr_value") {
+                crate::transport::Transport::set_pr_value(v);
+            }
+            if let Some(v) = stamps.get_float("lr_cost") {
+                crate::transport::Transport::set_lr_cost(v);
+            }
+            if let Some(v) = stamps.get_float("lr_stamp_timeout") {
+                crate::transport::Transport::set_link_stamp_timeout(v);
+            }
+            if let Some(v) = stamps.get_float("pr_stamp_timeout") {
+                crate::transport::Transport::set_pr_stamp_timeout(v);
+            }
+            if let Some(v) = stamps.get_int("max_workers") {
+                if v >= 1 {
+                    crate::stamps::set_max_workers(Some(v as usize));
+                }
+            }
+        }
+
         if let Some(reticulum) = self.config.get_section("reticulum") {
             if let Some(share) = reticulum.get_bool("share_instance") {
                 self.share_instance = share;
@@ -1133,6 +1199,15 @@ impl Reticulum {
                 if mode.is_some() {
                     FLAGS.lock().unwrap().autoconnect_interface_mode = mode;
                 }
+            }
+
+            // RNS 1.6.0–1.6.2 configurable inbound queue lengths
+            let da_q = reticulum.get_int("inbound_da_queue_length").and_then(|v| if v > 0 { Some(v as usize) } else { None });
+            let an_q = reticulum.get_int("inbound_an_queue_length").and_then(|v| if v > 0 { Some(v as usize) } else { None });
+            let pr_q = reticulum.get_int("inbound_pr_queue_length").and_then(|v| if v > 0 { Some(v as usize) } else { None });
+            let il_q = reticulum.get_int("inbound_il_queue_length").and_then(|v| if v > 0 { Some(v as usize) } else { None });
+            if da_q.is_some() || an_q.is_some() || pr_q.is_some() || il_q.is_some() {
+                crate::transport::Transport::set_inbound_queue_lengths(da_q, an_q, pr_q, il_q);
             }
         }
 
@@ -1470,6 +1545,9 @@ impl Reticulum {
         base.ifac_netkey = stub.ifac_netkey.clone();
         base.ifac_key = stub.ifac_key.clone();
         base.ifac_signature = stub.ifac_signature.clone();
+        base.hop_limiter = stub.hop_limiter;
+        base.destination_cost = stub.destination_cost;
+        base.pr_cost = stub.pr_cost;
     }
 
     /// An interface section's settings as the interface constructors take
@@ -1737,13 +1815,33 @@ impl Reticulum {
                 .and_then(|v| if v >= (IFAC_MIN_SIZE as i64) * 8 { Some((v as usize) / 8) } else { None })
                 .or_else(|| default_ifac_size_for_type(typ));
 
-            let ifac_netname = config.get("networkname").or_else(|| config.get("network_name")).map(|s| s.to_string());
-            let ifac_netkey = config.get("passphrase").or_else(|| config.get("pass_phrase")).map(|s| s.to_string());
+            let ifac_netname = config
+                .get("networkname")
+                .or_else(|| config.get("network_name"))
+                .filter(|s| !s.is_empty() && *s != "None")
+                .map(|s| s.to_string());
+            let ifac_netkey = config
+                .get("passphrase")
+                .or_else(|| config.get("pass_phrase"))
+                .filter(|s| !s.is_empty() && *s != "None")
+                .map(|s| s.to_string());
             let (ifac_key, ifac_signature) = derive_ifac_material(ifac_netname.as_deref(), ifac_netkey.as_deref());
+
+            let hop_limiter = config
+                .get_int("hop_limiter")
+                .map(|v| v.clamp(0, crate::transport::PATHFINDER_M as i64) as u8);
+            let destination_cost = config
+                .get_float("destination_cost")
+                .map(|v| v.clamp(0.0, crate::transport::STAMP_COST_CAP));
+            let pr_cost = config
+                .get_float("pr_cost")
+                .map(|v| v.clamp(0.0, crate::transport::STAMP_COST_CAP));
 
             let discoverable = config.get_bool("discoverable").unwrap_or(false);
             let mut discovery_announce_interval = None;
-            let mut discovery_stamp_value = config.get_int("discovery_stamp_value").map(|v| v as u32);
+            let mut discovery_stamp_value = config
+                .get_float("discovery_stamp_value")
+                .map(|v| v.clamp(0.0, crate::transport::STAMP_COST_CAP) as u32);
             let discovery_name = config.get("discovery_name").map(|s| s.to_string());
             let discovery_encrypt = config.get_bool("discovery_encrypt");
             let reachable_on = config.get("reachable_on").map(|s| s.to_string());
@@ -1808,6 +1906,9 @@ impl Reticulum {
             stub_config.ifac_netkey = ifac_netkey;
             stub_config.ifac_key = ifac_key;
             stub_config.ifac_signature = ifac_signature;
+            stub_config.hop_limiter = hop_limiter;
+            stub_config.destination_cost = destination_cost;
+            stub_config.pr_cost = pr_cost;
 
             // Extract address and port for TCP interfaces
             match typ {
@@ -1830,6 +1931,7 @@ impl Reticulum {
                     match crate::interfaces::udp_interface::UdpInterface::new(None, &config_map) {
                         Ok(mut interface) => {
                             Self::apply_interface_stub_to_base(&mut interface.base, mode, &stub_config);
+                            stub_config.online = Some(interface.base.online);
                             let interface = Arc::new(Mutex::new(interface));
                             let handler_iface = Arc::clone(&interface);
                             let name = handler_iface.lock().unwrap().base.name.clone().unwrap_or_default();

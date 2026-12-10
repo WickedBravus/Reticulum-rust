@@ -51,7 +51,98 @@ pub const STATE_UNRESPONSIVE: u8 = 0x01;
 pub const STATE_RESPONSIVE: u8 = 0x02;
 
 pub const LINK_TIMEOUT: f64 = crate::link::STALE_TIME * 1.25;
-pub const REVERSE_TIMEOUT: f64 = 8.0 * 60.0;
+pub const REVERSE_TIMEOUT: f64 = 3.0 * 60.0;
+
+// ── RNS 1.6.0–1.6.2 path pool, culling, filter, queue & stamp constants ──
+pub const PATH_TIMEOUT: f64 = 60.0 * 60.0 * 24.0 * 7.0;
+pub const UNUSED_PATH_LINGER: f64 = 60.0 * 105.0;
+pub const UNUSED_PATH_LINGER_LEAF: f64 = 60.0 * 12.0;
+pub const PATH_POOL_UNUSED_MAX: usize = 1536;
+pub const PATH_POOL_UNUSED_MIN: usize = 512;
+pub const PATH_POOL_USED_TARGET: usize = 2048;
+pub const PATH_SLOW_BITRATE: f64 = 25000.0;
+pub const PATH_SLOW_LINGER_FACTOR: f64 = 10.0;
+pub const TUNNEL_RECONNECT_WINDOW: f64 = 60.0 * 10.0;
+pub const RATE_TABLE_RETAIN: f64 = 60.0 * 60.0;
+pub const RATE_TABLE_MAX_ENTRIES: usize = 8192;
+pub const PR_STAMP_CACHE_MAXSIZE: usize = 256;
+
+pub const PR_EXT_HEADERLENGTH: usize = 2;
+pub const PR_EXT_STAMPLENGTH: usize = 14;
+pub const PR_EXT_PAYLOADLENGTH: usize = PR_EXT_HEADERLENGTH + PR_EXT_STAMPLENGTH;
+pub const PR_LEGACY_LENGTH: usize = 32;
+pub const PR_LENGTH: usize = 48;
+pub const PR_STAMPED_LENGTH: usize = PR_LENGTH + PR_EXT_PAYLOADLENGTH;
+
+pub const STAMP_COST_CAP: f64 = 100.0;
+pub const LINK_COST_CAP: f64 = 40.0;
+pub const DEFAULT_DESTINATION_COST: f64 = 23.5;
+pub const DEFAULT_DESTINATION_VALUE: f64 = 25.0;
+pub const DEFAULT_PR_COST: f64 = 15.8;
+pub const DEFAULT_PR_VALUE: f64 = 15.8;
+pub const DEFAULT_LR_COST: f64 = 12.5;
+pub const DEFAULT_LINK_STAMP_TIMEOUT: f64 = 15.0;
+pub const DEFAULT_PR_STAMP_TIMEOUT: f64 = 15.0;
+
+pub const INBOUND_DA_QUEUE_LENGTH: usize = 512;
+pub const INBOUND_AN_QUEUE_LENGTH: usize = 512;
+pub const INBOUND_PR_QUEUE_LENGTH: usize = 256;
+pub const INBOUND_IL_QUEUE_LENGTH: usize = 512;
+
+/// RNS 1.6.2 stamp, hop-limiter, and inbound-queue runtime configuration.
+/// Stored in its own RwLock so hot read paths (Destination, Link, Identity)
+/// never contend on the global `TRANSPORT` mutex.
+#[derive(Clone, Debug)]
+pub struct TransportStampConfig {
+    pub stamps_enabled: bool,
+    pub stamps_enforced: bool,
+    pub lr_stamps_enforced: bool,
+    pub stamp_destinations: bool,
+    pub stamp_prs: bool,
+    pub stamp_lrs: bool,
+    pub always_stamp_lrs: bool,
+    pub destination_cost: f64,
+    pub destination_value: f64,
+    pub pr_cost: f64,
+    pub pr_value: f64,
+    pub lr_cost: f64,
+    pub link_stamp_timeout: f64,
+    pub pr_stamp_timeout: f64,
+    pub hop_limiter: u8,
+    pub inbound_da_queue_length: usize,
+    pub inbound_an_queue_length: usize,
+    pub inbound_pr_queue_length: usize,
+    pub inbound_il_queue_length: usize,
+}
+
+impl Default for TransportStampConfig {
+    fn default() -> Self {
+        Self {
+            stamps_enabled: true,
+            stamps_enforced: true,
+            lr_stamps_enforced: true,
+            stamp_destinations: true,
+            stamp_prs: true,
+            stamp_lrs: true,
+            always_stamp_lrs: true,
+            destination_cost: DEFAULT_DESTINATION_COST,
+            destination_value: DEFAULT_DESTINATION_VALUE,
+            pr_cost: DEFAULT_PR_COST,
+            pr_value: DEFAULT_PR_VALUE,
+            lr_cost: DEFAULT_LR_COST,
+            link_stamp_timeout: DEFAULT_LINK_STAMP_TIMEOUT,
+            pr_stamp_timeout: DEFAULT_PR_STAMP_TIMEOUT,
+            hop_limiter: PATHFINDER_M,
+            inbound_da_queue_length: INBOUND_DA_QUEUE_LENGTH,
+            inbound_an_queue_length: INBOUND_AN_QUEUE_LENGTH,
+            inbound_pr_queue_length: INBOUND_PR_QUEUE_LENGTH,
+            inbound_il_queue_length: INBOUND_IL_QUEUE_LENGTH,
+        }
+    }
+}
+
+static STAMP_CONFIG: Lazy<parking_lot::RwLock<TransportStampConfig>> =
+    Lazy::new(|| parking_lot::RwLock::new(TransportStampConfig::default()));
 
 /// Minimum interval (seconds) between announce dispatches to the same
 /// local client interface — used by Fix C (bulk announce forwarding)
@@ -168,6 +259,7 @@ pub const IDX_AT_PACKET: usize = 5;
 pub const IDX_AT_LCL_RBRD: usize = 6;
 pub const IDX_AT_BLCK_RBRD: usize = 7;
 pub const IDX_AT_ATTCHD_IF: usize = 8;
+pub const IDX_AT_DEDUP_IFS: usize = 9;
 
 pub const IDX_LT_TIMESTAMP: usize = 0;
 pub const IDX_LT_NH_TRID: usize = 1;
@@ -253,6 +345,17 @@ pub struct InterfaceStub {
     pub tunnel_id: Option<Vec<u8>>,
     pub parent_is_local_shared: bool,
     pub is_connected_to_shared_instance: bool,
+    /// RNS 1.6.2 per-interface hop limiter, stamp costs, and violation counters.
+    pub hop_limiter: Option<u8>,
+    pub destination_cost: Option<f64>,
+    pub pr_cost: Option<f64>,
+    pub protocol_violations: u64,
+    pub ifac_violations: u64,
+    pub packet_filter_hits: u64,
+    pub hop_limiter_hits: u64,
+    pub afrxc: u64,
+    pub frxb: u64,
+    pub ftxb: u64,
     /// Wall-clock seconds of the most recent successful inbound packet
     /// processed on this interface. Updated by `Transport::inbound`.
     /// Consumed by the §1 watchdog in `Transport::outbound` to detect
@@ -464,6 +567,10 @@ pub struct InterfaceStubConfig {
     pub ifac_netkey: Option<String>,
     pub ifac_key: Option<Vec<u8>>,
     pub ifac_signature: Option<Vec<u8>>,
+    /// RNS 1.6.2 per-interface hop limiter and stamp costs.
+    pub hop_limiter: Option<u8>,
+    pub destination_cost: Option<f64>,
+    pub pr_cost: Option<f64>,
     /// See `InterfaceStub::repr`.
     pub repr: Option<String>,
 }
@@ -640,6 +747,17 @@ pub struct TransportState {
     /// a hard violation of DESIGN_PRINCIPLES.md §1 (5 s send budget).
     /// NEVER REMOVE EVER.
     pub path_verified_this_session: HashSet<Vec<u8>>,
+    /// Bounded cache of generated PR stamps: `(material[32], stamp[14])`.
+    pub pr_stamp_cache: VecDeque<([u8; 32], [u8; PR_EXT_STAMPLENGTH])>,
+    /// RNS 1.6.2 destination-type hash filtering (10-byte name hashes).
+    pub required_destinations_only: bool,
+    pub blocked_destination_types: HashSet<[u8; 10]>,
+    pub allowed_destination_types: HashSet<[u8; 10]>,
+    pub client_destination_types: HashMap<Vec<u8>, HashSet<[u8; 10]>>,
+    /// Track when a disconnected tunnel lost its interface for TUNNEL_RECONNECT_WINDOW culling.
+    pub tunnel_disconnected_at: HashMap<Vec<u8>, f64>,
+    /// Wall-clock of last announce_rate_table culling pass.
+    pub rate_table_last_culled: f64,
 }
 
 #[derive(Clone, Debug)]
@@ -649,10 +767,11 @@ pub enum AnnounceEntryValue {
     Retries(u8),
     ReceivedFrom(Vec<u8>),
     Hops(u8),
-    Packet(Packet),
+    Packet(Box<Packet>),
     LocalRebroadcasts(u8),
     BlockRebroadcasts(bool),
     AttachedInterface(Option<String>),
+    DedupInterfaces(HashSet<String>),
 }
 
 /// A single learned path to a destination. Replaces the old sparse-vector
@@ -672,11 +791,18 @@ pub struct PathEntry {
     pub receiving_interface: Option<String>,
     /// Packet hash of the announce that established this path.
     pub packet_hash: Vec<u8>,
+    /// Wall-clock timestamp of last forwarding/link use (0.0 = never used; RNS 1.6.0+).
+    #[serde(default)]
+    pub used: f64,
 }
 
 impl PathEntry {
-    /// True when this entry's expiry has elapsed.
+    /// True when this entry's expiry has elapsed. Local destination paths
+    /// (`hops == 0`) are never considered expired (RNS 1.6.1 fix).
     pub fn is_expired(&self, now: f64) -> bool {
+        if self.hops == 0 {
+            return false;
+        }
         now >= self.expires
     }
 }
@@ -1345,25 +1471,11 @@ impl Transport {
         if packet.data.len() <= offset {
             return None;
         }
-        Some(packet.data[offset..].to_vec())
-    }
-
-    fn extract_announce_ratchet(packet: &Packet) -> Option<Vec<u8>> {
-        if packet.context_flag != crate::packet::FLAG_SET {
-            return None;
-        }
-
-        let pubkey_len = crate::identity::KEYSIZE / 8;
-        let name_hash_len = crate::identity::NAME_HASH_LENGTH / 8;
-        let random_hash_len = 10usize;
-        let ratchet_len = crate::identity::RATCHETSIZE / 8;
-        let start = pubkey_len + name_hash_len + random_hash_len;
-        let end = start + ratchet_len;
-        if packet.data.len() < end {
-            return None;
-        }
-
-        Some(packet.data[start..end].to_vec())
+        let raw_app_data = &packet.data[offset..];
+        let dest_hash = packet.destination_hash.as_deref().unwrap_or(&[]);
+        let pub_key = &packet.data[..pubkey_len];
+        let name_hash = &packet.data[pubkey_len..pubkey_len + name_hash_len];
+        Identity::strip_announce_ext_payload(dest_hash, pub_key, name_hash, raw_app_data, 0.0)
     }
 
     fn extract_announce_identity(packet: &Packet) -> Option<Identity> {
@@ -1475,6 +1587,7 @@ impl Transport {
                                         expires: entry.expires,
                                         receiving_interface: interface_name,
                                         packet_hash: entry.packet_hash,
+                                        used: 0.0,
                                     };
                                     if loaded_dests.len() < 32 {
                                         loaded_dests.push(crate::hexrep(
@@ -1989,6 +2102,9 @@ impl Transport {
         iface.ifac_netkey = config.ifac_netkey;
         iface.ifac_key = config.ifac_key;
         iface.ifac_signature = config.ifac_signature;
+        iface.hop_limiter = config.hop_limiter;
+        iface.destination_cost = config.destination_cost;
+        iface.pr_cost = config.pr_cost;
         iface.repr = config.repr.unwrap_or_default();
         iface
     }
@@ -2380,70 +2496,643 @@ impl Transport {
         // Placeholder for parity; blackhole list updates are handled in job loop.
     }
 
-    pub fn path_request_handler(data: &[u8], packet: &Packet) {
-        // Path request handler for path request control destination
-        // Parses incoming path requests and invokes path_request workflow
-        
-        if data.len() < crate::reticulum::TRUNCATED_HASHLENGTH / 8 {
-            return;
-        }
+    // =========================================================================
+    // RNS 1.6.2 Stamp, Filter, Hop Limiter, Inbound Queue & Violation APIs
+    // =========================================================================
 
-        let destination_hash = &data[0..crate::reticulum::TRUNCATED_HASHLENGTH / 8];
-        
-        // Extract requesting transport instance ID if present
-        let requesting_transport_instance = if data.len() > (crate::reticulum::TRUNCATED_HASHLENGTH / 8) * 2 {
-            Some(&data[crate::reticulum::TRUNCATED_HASHLENGTH / 8..(crate::reticulum::TRUNCATED_HASHLENGTH / 8) * 2])
+    pub fn stamp_config() -> TransportStampConfig {
+        STAMP_CONFIG.read().clone()
+    }
+
+    pub fn reset_stamp_config_to_defaults() {
+        *STAMP_CONFIG.write() = TransportStampConfig::default();
+    }
+}
+
+/// Test-only RAII guard for pre-1.6.2 unit tests that exercise legacy unstamped
+/// announces/path-requests or debug-mode announce serialization without altering
+/// production 1.6.2 defaults (which remain strictly ON).
+#[cfg(test)]
+pub(crate) struct TestStampGuard {
+    _lock: std::sync::MutexGuard<'static, ()>,
+    saved: TransportStampConfig,
+}
+
+#[cfg(test)]
+static TEST_STAMP_LOCK: once_cell::sync::Lazy<std::sync::Mutex<()>> =
+    once_cell::sync::Lazy::new(|| std::sync::Mutex::new(()));
+
+#[cfg(test)]
+impl TestStampGuard {
+    pub(crate) fn legacy_disabled() -> Self {
+        let lock = TEST_STAMP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let saved = STAMP_CONFIG.read().clone();
+        {
+            let mut cfg = STAMP_CONFIG.write();
+            cfg.stamps_enabled = false;
+            cfg.stamps_enforced = false;
+            cfg.lr_stamps_enforced = false;
+            cfg.stamp_destinations = false;
+            cfg.stamp_prs = false;
+            cfg.stamp_lrs = false;
+        }
+        Self { _lock: lock, saved }
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestStampGuard {
+    fn drop(&mut self) {
+        *STAMP_CONFIG.write() = self.saved.clone();
+    }
+}
+
+impl Transport {
+
+    pub fn stamps_enabled() -> bool {
+        STAMP_CONFIG.read().stamps_enabled
+    }
+
+    pub fn set_stamps_enabled(enabled: bool) {
+        STAMP_CONFIG.write().stamps_enabled = enabled;
+    }
+
+    pub fn stamps_enforced() -> bool {
+        STAMP_CONFIG.read().stamps_enforced
+    }
+
+    pub fn set_stamps_enforced(enforced: bool) {
+        STAMP_CONFIG.write().stamps_enforced = enforced;
+    }
+
+    pub fn lr_stamps_enforced() -> bool {
+        STAMP_CONFIG.read().lr_stamps_enforced
+    }
+
+    pub fn set_lr_stamps_enforced(enforced: bool) {
+        STAMP_CONFIG.write().lr_stamps_enforced = enforced;
+    }
+
+    pub fn stamp_destinations() -> bool {
+        STAMP_CONFIG.read().stamp_destinations
+    }
+
+    pub fn set_stamp_destinations(enabled: bool) {
+        STAMP_CONFIG.write().stamp_destinations = enabled;
+    }
+
+    pub fn stamp_prs() -> bool {
+        STAMP_CONFIG.read().stamp_prs
+    }
+
+    pub fn set_stamp_prs(enabled: bool) {
+        STAMP_CONFIG.write().stamp_prs = enabled;
+    }
+
+    pub fn stamp_lrs() -> bool {
+        STAMP_CONFIG.read().stamp_lrs
+    }
+
+    pub fn set_stamp_lrs(enabled: bool) {
+        STAMP_CONFIG.write().stamp_lrs = enabled;
+    }
+
+    pub fn always_stamp_lrs() -> bool {
+        STAMP_CONFIG.read().always_stamp_lrs
+    }
+
+    pub fn set_always_stamp_lrs(enabled: bool) {
+        STAMP_CONFIG.write().always_stamp_lrs = enabled;
+    }
+
+    pub fn destination_cost() -> f64 {
+        STAMP_CONFIG.read().destination_cost
+    }
+
+    pub fn set_destination_cost(cost: f64) {
+        STAMP_CONFIG.write().destination_cost = cost.clamp(0.0, STAMP_COST_CAP);
+    }
+
+    pub fn destination_value() -> f64 {
+        STAMP_CONFIG.read().destination_value
+    }
+
+    pub fn set_destination_value(value: f64) {
+        STAMP_CONFIG.write().destination_value = value.clamp(0.0, STAMP_COST_CAP);
+    }
+
+    pub fn pr_cost() -> f64 {
+        STAMP_CONFIG.read().pr_cost
+    }
+
+    pub fn set_pr_cost(cost: f64) {
+        STAMP_CONFIG.write().pr_cost = cost.clamp(0.0, STAMP_COST_CAP);
+    }
+
+    pub fn pr_value() -> f64 {
+        STAMP_CONFIG.read().pr_value
+    }
+
+    pub fn set_pr_value(value: f64) {
+        STAMP_CONFIG.write().pr_value = value.clamp(0.0, STAMP_COST_CAP);
+    }
+
+    pub fn lr_cost() -> f64 {
+        STAMP_CONFIG.read().lr_cost
+    }
+
+    pub fn set_lr_cost(cost: f64) {
+        STAMP_CONFIG.write().lr_cost = cost.clamp(0.0, LINK_COST_CAP);
+    }
+
+    pub fn link_stamp_timeout() -> f64 {
+        STAMP_CONFIG.read().link_stamp_timeout
+    }
+
+    pub fn set_link_stamp_timeout(timeout: f64) {
+        STAMP_CONFIG.write().link_stamp_timeout = timeout.max(0.020);
+    }
+
+    pub fn pr_stamp_timeout() -> f64 {
+        STAMP_CONFIG.read().pr_stamp_timeout
+    }
+
+    pub fn set_pr_stamp_timeout(timeout: f64) {
+        STAMP_CONFIG.write().pr_stamp_timeout = timeout.max(0.020);
+    }
+
+    pub fn hop_limiter() -> u8 {
+        STAMP_CONFIG.read().hop_limiter
+    }
+
+    pub fn set_hop_limiter(limit: u8) {
+        STAMP_CONFIG.write().hop_limiter = limit.min(PATHFINDER_M);
+    }
+
+    pub fn set_interface_hop_limiter(interface_name: &str, limit: Option<u8>) {
+        let mut state = TRANSPORT.lock().unwrap();
+        if let Some(iface) = state.interfaces.iter_mut().find(|i| i.name == interface_name) {
+            iface.hop_limiter = limit.map(|l| l.min(PATHFINDER_M));
+        }
+    }
+
+    pub fn set_inbound_queue_lengths(da: Option<usize>, an: Option<usize>, pr: Option<usize>, il: Option<usize>) {
+        let mut cfg = STAMP_CONFIG.write();
+        if let Some(v) = da {
+            cfg.inbound_da_queue_length = v.max(1);
+        }
+        if let Some(v) = an {
+            cfg.inbound_an_queue_length = v.max(1);
+        }
+        if let Some(v) = pr {
+            cfg.inbound_pr_queue_length = v.max(1);
+        }
+        if let Some(v) = il {
+            cfg.inbound_il_queue_length = v.max(1);
+        }
+    }
+
+    pub fn inbound_queue_lengths() -> (usize, usize, usize, usize) {
+        let cfg = STAMP_CONFIG.read();
+        (
+            cfg.inbound_da_queue_length,
+            cfg.inbound_an_queue_length,
+            cfg.inbound_pr_queue_length,
+            cfg.inbound_il_queue_length,
+        )
+    }
+
+    /// Record a protocol violation on an interface (e.g. invalid/missing stamp,
+    /// malformed announce/PR/LR).
+    pub fn record_protocol_violation(interface_name: &str, reason: &str) {
+        {
+            let mut state = TRANSPORT.lock().unwrap();
+            if let Some(iface) = state.interfaces.iter_mut().find(|i| i.name == interface_name) {
+                iface.protocol_violations = iface.protocol_violations.saturating_add(1);
+            }
+            if let Some(iface) = state.local_client_interfaces.iter_mut().find(|i| i.name == interface_name) {
+                iface.protocol_violations = iface.protocol_violations.saturating_add(1);
+            }
+        }
+        crate::log(
+            &format!("Protocol violation on {}: {}", interface_name, reason),
+            crate::LOG_DEBUG,
+            false,
+            false,
+        );
+    }
+
+    pub fn record_ifac_violation(interface_name: &str) {
+        let mut state = TRANSPORT.lock().unwrap();
+        if let Some(iface) = state.interfaces.iter_mut().find(|i| i.name == interface_name) {
+            iface.ifac_violations = iface.ifac_violations.saturating_add(1);
+        }
+    }
+
+    pub fn record_packet_filter_hit(interface_name: &str, raw_len: usize) {
+        let mut state = TRANSPORT.lock().unwrap();
+        if let Some(iface) = state.interfaces.iter_mut().find(|i| i.name == interface_name) {
+            iface.packet_filter_hits = iface.packet_filter_hits.saturating_add(1);
+            iface.frxb = iface.frxb.saturating_add(raw_len as u64);
+        }
+    }
+
+    pub fn record_hop_limiter_hit(interface_name: &str, raw_len: usize) {
+        let mut state = TRANSPORT.lock().unwrap();
+        if let Some(iface) = state.interfaces.iter_mut().find(|i| i.name == interface_name) {
+            iface.hop_limiter_hits = iface.hop_limiter_hits.saturating_add(1);
+            iface.frxb = iface.frxb.saturating_add(raw_len as u64);
+        }
+    }
+
+    /// Returns `(protocol_violations, ifac_violations, packet_filter_hits, hop_limiter_hits, afrxc)`.
+    pub fn interface_violation_stats(interface_name: &str) -> (u64, u64, u64, u64, u64) {
+        let state = TRANSPORT.lock().unwrap();
+        if let Some(iface) = state.interfaces.iter().find(|i| i.name == interface_name) {
+            return (
+                iface.protocol_violations,
+                iface.ifac_violations,
+                iface.packet_filter_hits,
+                iface.hop_limiter_hits,
+                iface.afrxc,
+            );
+        }
+        (0, 0, 0, 0, 0)
+    }
+
+    pub fn path_table_len() -> usize {
+        TRANSPORT.lock().unwrap().path_table.len()
+    }
+
+    /// Insert a synthetic path entry (used by integration/stress culling tests).
+    pub fn insert_synthetic_path(
+        destination_hash: Vec<u8>,
+        next_hop: Vec<u8>,
+        hops: u8,
+        interface_name: &str,
+        timestamp: f64,
+        used: bool,
+    ) {
+        let mut state = TRANSPORT.lock().unwrap();
+        let entry = PathEntry {
+            timestamp,
+            next_hop,
+            hops,
+            expires: timestamp + PATHFINDER_E,
+            receiving_interface: Some(interface_name.to_string()),
+            packet_hash: vec![0u8; 32],
+            used: if used { timestamp } else { 0.0 },
+        };
+        let mut list = VecDeque::with_capacity(1);
+        list.push_back(entry);
+        state.path_table.insert(destination_hash, list);
+    }
+
+    /// Run one deterministic pass of RNS 1.6.0–1.6.2 path-pool cap culling,
+    /// preserving all local destination paths (`hops == 0`). Returns number of paths evicted.
+    pub fn cull_path_pool() -> usize {
+        let mut state = TRANSPORT.lock().unwrap();
+        let mut stale_paths: Vec<Vec<u8>> = Vec::new();
+        let mut unused_candidates: Vec<(f64, Vec<u8>)> = Vec::new();
+        let mut used_candidates: Vec<(f64, Vec<u8>)> = Vec::new();
+        for (dest_hash, entries) in state.path_table.iter() {
+            if entries.is_empty() || entries.iter().any(|e| e.hops == 0) {
+                continue;
+            }
+            if let Some(front) = entries.front() {
+                if front.used == 0.0 {
+                    unused_candidates.push((front.timestamp, dest_hash.clone()));
+                } else {
+                    used_candidates.push((front.used, dest_hash.clone()));
+                }
+            }
+        }
+        if unused_candidates.len() > PATH_POOL_UNUSED_MAX {
+            unused_candidates.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let drop_count = unused_candidates.len().saturating_sub(PATH_POOL_UNUSED_MIN);
+            for (_, hash) in unused_candidates.into_iter().take(drop_count) {
+                stale_paths.push(hash);
+            }
+        }
+        if used_candidates.len() > PATH_POOL_USED_TARGET {
+            used_candidates.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let drop_count = used_candidates.len().saturating_sub(PATH_POOL_USED_TARGET);
+            for (_, hash) in used_candidates.into_iter().take(drop_count) {
+                stale_paths.push(hash);
+            }
+        }
+        let mut removed = 0usize;
+        for hash in stale_paths {
+            if state.path_table.remove(&hash).is_some() {
+                removed += 1;
+            }
+        }
+        if removed > 0 {
+            state.path_table_dirty = true;
+        }
+        removed
+    }
+
+    // ── Destination type hash filtering (RNS 1.6.2) ──────────────────────
+
+    fn parse_destination_type_hash(entry: &str) -> Option<[u8; 10]> {
+        let trimmed = entry.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if trimmed.len() == 20 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+            let mut out = [0u8; 10];
+            for i in 0..10 {
+                let byte = u8::from_str_radix(&trimmed[i * 2..i * 2 + 2], 16).ok()?;
+                out[i] = byte;
+            }
+            return Some(out);
+        }
+        let h = crate::destination::Destination::name_hash_from_full_name(trimmed);
+        let mut out = [0u8; 10];
+        if h.len() == 10 {
+            out.copy_from_slice(&h);
+            Some(out)
         } else {
             None
-        };
-        
-        // Extract tag bytes if present
-        let mut tag_bytes: Option<Vec<u8>> = None;
-        if data.len() > (crate::reticulum::TRUNCATED_HASHLENGTH / 8) * 2 {
-            let raw_tags = &data[(crate::reticulum::TRUNCATED_HASHLENGTH / 8) * 2..];
-            if !raw_tags.is_empty() {
-                let max_len = crate::reticulum::TRUNCATED_HASHLENGTH / 8;
-                let slice_end = raw_tags.len().min(max_len);
-                tag_bytes = Some(raw_tags[..slice_end].to_vec());
-            }
-        } else if data.len() > crate::reticulum::TRUNCATED_HASHLENGTH / 8 {
-            let raw_tags = &data[crate::reticulum::TRUNCATED_HASHLENGTH / 8..];
-            if !raw_tags.is_empty() {
-                let max_len = crate::reticulum::TRUNCATED_HASHLENGTH / 8;
-                let slice_end = raw_tags.len().min(max_len);
-                tag_bytes = Some(raw_tags[..slice_end].to_vec());
+        }
+    }
+
+    pub fn set_required_destinations_only(enabled: bool) {
+        TRANSPORT.lock().unwrap().required_destinations_only = enabled;
+    }
+
+    pub fn required_destinations_only() -> bool {
+        TRANSPORT.lock().unwrap().required_destinations_only
+    }
+
+    pub fn block_destination_type(entry: &str) -> bool {
+        if let Some(nh) = Self::parse_destination_type_hash(entry) {
+            TRANSPORT.lock().unwrap().blocked_destination_types.insert(nh);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn allow_destination_type(entry: &str) -> bool {
+        if let Some(nh) = Self::parse_destination_type_hash(entry) {
+            TRANSPORT.lock().unwrap().allowed_destination_types.insert(nh);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn wants_destination_type(full_name: &str, requester: &[u8]) -> bool {
+        if let Some(nh) = Self::parse_destination_type_hash(full_name) {
+            let mut state = TRANSPORT.lock().unwrap();
+            state
+                .client_destination_types
+                .entry(requester.to_vec())
+                .or_default()
+                .insert(nh);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn unwants_destination_type(full_name: &str, requester: &[u8]) -> bool {
+        if let Some(nh) = Self::parse_destination_type_hash(full_name) {
+            let mut state = TRANSPORT.lock().unwrap();
+            if let Some(set) = state.client_destination_types.get_mut(requester) {
+                set.remove(&nh);
+                if set.is_empty() {
+                    state.client_destination_types.remove(requester);
+                }
+                return true;
             }
         }
-        
+        false
+    }
+
+    pub fn clear_destination_type_filters() {
+        let mut state = TRANSPORT.lock().unwrap();
+        state.required_destinations_only = false;
+        state.blocked_destination_types.clear();
+        state.allowed_destination_types.clear();
+        state.client_destination_types.clear();
+    }
+
+    pub fn destination_type_allowed(name_hash: &[u8]) -> bool {
+        if name_hash.len() < 10 {
+            return true;
+        }
+        let mut arr = [0u8; 10];
+        arr.copy_from_slice(&name_hash[..10]);
+        let state = TRANSPORT.lock().unwrap();
+        Self::is_destination_type_allowed(&state, &arr)
+    }
+
+    fn is_destination_type_allowed(state: &TransportState, name_hash: &[u8; 10]) -> bool {
+        if state.blocked_destination_types.contains(name_hash) {
+            return false;
+        }
+        if state.required_destinations_only {
+            if state.allowed_destination_types.contains(name_hash) {
+                return true;
+            }
+            for wanted in state.client_destination_types.values() {
+                if wanted.contains(name_hash) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        true
+    }
+
+    /// Returns `(total_paths, unused_paths)` across `path_table` (RNS 1.6.2 `path_pool_counts`).
+    pub fn path_pool_counts() -> (usize, usize) {
+        let state = TRANSPORT.lock().unwrap();
+        let mut total = 0usize;
+        let mut unused = 0usize;
+        for entries in state.path_table.values() {
+            if let Some(front) = entries.front() {
+                total += 1;
+                if front.hops > 0 && front.used == 0.0 {
+                    unused += 1;
+                }
+            }
+        }
+        (total, unused)
+    }
+
+    // ── Path request wire parsing & 1.6.2 stamping (zero-alloc hot path) ──
+
+    /// Parse a path request payload per RNS 1.6.2:
+    /// - 32 bytes (`PR_LEGACY_LENGTH`): `dst(16) || tag(16)`
+    /// - 48 bytes (`PR_LENGTH`): `dst(16) || transport_id(16) || tag(16)`
+    /// - 64 bytes (`PR_STAMPED_LENGTH`): `dst(16) || transport_id(16) || tag(16) || 0xC1 || flags || stamp(14)`
+    /// Also tolerates legacy variable-length tags (`17..32` or `33..47`) when stamps are not enforced.
+    pub fn parse_path_request(
+        data: &[u8],
+    ) -> Option<(&[u8], Option<&[u8]>, &[u8], Option<&[u8]>)> {
+        let hlen = crate::reticulum::TRUNCATED_HASHLENGTH / 8; // 16
+        if data.len() <= hlen {
+            return None;
+        }
+        let destination_hash = &data[0..hlen];
+        if data.len() == PR_STAMPED_LENGTH {
+            let transport_id = &data[hlen..hlen * 2];
+            let tag = &data[hlen * 2..hlen * 3];
+            let ext = &data[hlen * 3..];
+            if ext.len() == PR_EXT_PAYLOADLENGTH
+                && ext[0] == crate::identity::EXTPAYLOADMARKER
+            {
+                let stamp = &ext[PR_EXT_HEADERLENGTH..];
+                return Some((destination_hash, Some(transport_id), tag, Some(stamp)));
+            }
+            return None;
+        }
+        if data.len() == PR_LENGTH {
+            let transport_id = &data[hlen..hlen * 2];
+            let tag = &data[hlen * 2..hlen * 3];
+            return Some((destination_hash, Some(transport_id), tag, None));
+        }
+        if data.len() == PR_LEGACY_LENGTH {
+            let tag = &data[hlen..hlen * 2];
+            return Some((destination_hash, None, tag, None));
+        }
+        if data.len() > hlen * 2 {
+            let transport_id = &data[hlen..hlen * 2];
+            let tag_end = (hlen * 3).min(data.len());
+            let tag = &data[hlen * 2..tag_end];
+            return Some((destination_hash, Some(transport_id), tag, None));
+        }
+        if data.len() > hlen && data.len() < PR_LEGACY_LENGTH {
+            let tag = &data[hlen..];
+            return Some((destination_hash, None, tag, None));
+        }
+        None
+    }
+
+    /// Zero-allocation PR stamp verification over `dest_hash(16) || tag(16)`.
+    pub fn validate_pr_stamp(
+        destination_hash: &[u8],
+        tag: &[u8],
+        stamp: &[u8],
+        required_cost: f64,
+    ) -> bool {
+        if stamp.len() != PR_EXT_STAMPLENGTH || destination_hash.len() != 16 || tag.len() != 16 {
+            return false;
+        }
+        let mut material = [0u8; 32];
+        material[..16].copy_from_slice(destination_hash);
+        material[16..32].copy_from_slice(tag);
+        crate::stamps::stamp_valid(stamp, required_cost, &material)
+    }
+
+    /// Generate (or fetch from bounded 256-entry cache) a 14-byte PR stamp for `dest_hash || tag`.
+    pub fn stamp_path_request(
+        destination_hash: &[u8],
+        tag: &[u8],
+        target_value: f64,
+        timeout: f64,
+    ) -> Option<[u8; PR_EXT_STAMPLENGTH]> {
+        if destination_hash.len() != 16 || tag.len() != 16 {
+            return None;
+        }
+        let mut material = [0u8; 32];
+        material[..16].copy_from_slice(destination_hash);
+        material[16..32].copy_from_slice(tag);
+
+        {
+            let state = TRANSPORT.lock().unwrap();
+            for (k, v) in &state.pr_stamp_cache {
+                if k == &material && crate::stamps::stamp_valid(v, target_value, &material) {
+                    return Some(*v);
+                }
+            }
+        }
+
+        let (stamp_vec, _val) = crate::stamps::generate_short_stamp(
+            &material,
+            target_value,
+            Some(timeout.max(0.020)),
+            None,
+        )?;
+        if stamp_vec.len() != PR_EXT_STAMPLENGTH {
+            return None;
+        }
+        let mut stamp_arr = [0u8; PR_EXT_STAMPLENGTH];
+        stamp_arr.copy_from_slice(&stamp_vec);
+
+        {
+            let mut state = TRANSPORT.lock().unwrap();
+            if state.pr_stamp_cache.len() >= PR_STAMP_CACHE_MAXSIZE {
+                state.pr_stamp_cache.pop_front();
+            }
+            state.pr_stamp_cache.push_back((material, stamp_arr));
+        }
+        Some(stamp_arr)
+    }
+
+    pub fn path_request_handler(data: &[u8], packet: &Packet) {
         let is_from_local_client = Transport::from_local_client(packet);
 
-        // RNS/Transport.py:1838-1840 — a path request without a tag is a
-        // protocol violation, full stop. There is no "tagless format used by
-        // some clients" exemption in the reference, and there was no
-        // exemption for our own destinations either: a tagless request is
-        // the one shape of request that cannot be deduplicated, so answering
-        // it turns every replay into another announce off this node.
-        let tag_bytes = match tag_bytes {
-            Some(tag) => tag,
-            None => {
-                crate::log(
-                    &format!(
-                        "Ignoring tagless path request for {}",
-                        crate::hexrep(destination_hash, true)
-                    ),
-                    crate::LOG_DEBUG,
-                    false,
-                    false,
-                );
-                return;
+        let (destination_hash, requesting_transport_instance, tag_slice, stamp_opt) =
+            match Transport::parse_path_request(data) {
+                Some(parsed) => parsed,
+                None => {
+                    if let Some(ref iface_name) = packet.receiving_interface {
+                        Transport::record_protocol_violation(
+                            iface_name,
+                            "malformed or tagless path request",
+                        );
+                    }
+                    return;
+                }
+            };
+
+        if !is_from_local_client && Transport::stamps_enabled() && Transport::stamps_enforced() {
+            let required_cost = {
+                let state = TRANSPORT.lock().unwrap();
+                packet
+                    .receiving_interface
+                    .as_deref()
+                    .and_then(|name| state.interfaces.iter().find(|i| i.name == name))
+                    .and_then(|iface| iface.pr_cost)
+                    .unwrap_or_else(Transport::pr_cost)
+            };
+            if required_cost > 0.0 {
+                let valid = match stamp_opt {
+                    Some(stamp) => {
+                        Transport::validate_pr_stamp(destination_hash, tag_slice, stamp, required_cost)
+                    }
+                    None => false,
+                };
+                if !valid {
+                    if let Some(ref iface_name) = packet.receiving_interface {
+                        Transport::record_protocol_violation(
+                            iface_name,
+                            if stamp_opt.is_none() {
+                                "unstamped path request"
+                            } else {
+                                "invalid or under-costed path request stamp"
+                            },
+                        );
+                    }
+                    return;
+                }
             }
-        };
+        }
+
+        let tag_bytes = tag_slice.to_vec();
 
         // RNS/Transport.py:1847-1858 — destination_hash + tag is the only
         // loop suppression path requests have. It is checked against the
         // current generation of tags AND the previous one, so a rotation
         // cannot re-open a request that was already answered.
-        let unique_tag = [destination_hash, tag_bytes.as_slice()].concat();
+        let mut unique_tag = Vec::with_capacity(destination_hash.len() + tag_bytes.len());
+        unique_tag.extend_from_slice(destination_hash);
+        unique_tag.extend_from_slice(&tag_bytes);
         let is_new = {
             let mut state = TRANSPORT.lock().unwrap();
             if state.discovery_pr_tags_prev.contains(&unique_tag) {
@@ -2721,7 +3410,7 @@ impl Transport {
                 AnnounceEntryValue::Retries(retries),
                 AnnounceEntryValue::ReceivedFrom(next_hop),
                 AnnounceEntryValue::Hops(announce_hops),
-                AnnounceEntryValue::Packet(packet.clone()),
+                AnnounceEntryValue::Packet(Box::new(packet.clone())),
                 AnnounceEntryValue::LocalRebroadcasts(local_rebroadcasts),
                 AnnounceEntryValue::BlockRebroadcasts(block_rebroadcasts),
                 AnnounceEntryValue::AttachedInterface(attached_interface.clone()),
@@ -3131,6 +3820,7 @@ impl Transport {
                 expires: path_expires,
                 receiving_interface: Some(interface.to_string()),
                 packet_hash,
+                used: 0.0,
             });
             state.path_table_dirty = true;
             restored += 1;
@@ -3282,7 +3972,10 @@ impl Transport {
                             let dest_hash = dest.hash.clone();
                             if let Some(deque) = state.path_table.get_mut(&dest_hash) {
                                 if let Some(front) = deque.front_mut() {
-                                    front.timestamp = 0.0;
+                                    // RNS 1.6.1 fix: never expire an instance's own local destination path (hops == 0).
+                                    if front.hops > 0 {
+                                        front.timestamp = 0.0;
+                                    }
                                 }
                                 state.tables_last_culled = 0.0;
                             }
@@ -3430,6 +4123,11 @@ impl Transport {
                         // Matches Python Transport.py line ~1803:
                         //   if packet.receiving_interface != local_interface:
                         new_packet.receiving_interface = packet.receiving_interface.clone();
+                        if let Some(AnnounceEntryValue::DedupInterfaces(blocked)) =
+                            announce_entry.get(IDX_AT_DEDUP_IFS)
+                        {
+                            new_packet.blocked_interfaces = blocked.iter().cloned().collect();
+                        }
                         new_packet.update_hash();
                         outgoing.push(new_packet);
                     }
@@ -3730,10 +4428,7 @@ impl Transport {
         }
 
         if state.packet_hashlist.len() > state.hashlist_maxsize / 2 {
-            state.packet_hashlist_prev = state.packet_hashlist.clone();
-            state.packet_hashlist.clear();
-            // Rotate the validated-announce cache in lockstep with the packet
-            // hashlist so it can never grow unbounded.
+            state.packet_hashlist_prev = std::mem::take(&mut state.packet_hashlist);
             state.validated_announce_hashes_prev = std::mem::take(&mut state.validated_announce_hashes);
         }
 
@@ -3948,94 +4643,199 @@ impl Transport {
             }
 
             let mut stale_paths = Vec::new();
-            // Multi-entry culling: iterate each dest's deque, evict expired
-            // entries, remove the dest entirely when its deque is empty.
+            // Multi-entry culling (RNS 1.6.0–1.6.2):
+            // 1. Evict expired entries, mode-adjusted AP/roaming expiry, and
+            //    unused-path linger — NEVER evicting local destination paths (`hops == 0`, RNS 1.6.1 fix).
             let now_ts = now();
+            let transport_enabled_flag = state.transport_enabled;
+            let interface_bitrates: HashMap<String, f64> = state
+                .interfaces
+                .iter()
+                .filter_map(|i| i.bitrate.map(|b| (i.name.clone(), b)))
+                .collect();
             let mut cull_dirty = false;
             for (destination_hash, entries) in state.path_table.iter_mut() {
-                // Evict individual expired entries
                 let before = entries.len();
-                entries.retain(|e| !e.is_expired(now_ts));
-                if entries.is_empty() {
+                entries.retain(|e| {
+                    // RNS 1.6.1 fix: local destination paths (hops == 0) are never culled.
+                    if e.hops == 0 {
+                        return true;
+                    }
+                    if e.is_expired(now_ts) {
+                        return false;
+                    }
+                    let mut expiry = e.expires;
+                    let mut is_slow = false;
+                    if let Some(ref name) = e.receiving_interface {
+                        if let Some(mode) = interface_modes.get(name) {
+                            if *mode == InterfaceStub::MODE_ACCESS_POINT {
+                                expiry = expiry.min(e.timestamp + AP_PATH_TIME);
+                            } else if *mode == InterfaceStub::MODE_ROAMING {
+                                expiry = expiry.min(e.timestamp + ROAMING_PATH_TIME);
+                            }
+                        }
+                        if let Some(br) = interface_bitrates.get(name) {
+                            if *br > 0.0 && *br < PATH_SLOW_BITRATE {
+                                is_slow = true;
+                            }
+                        }
+                    }
+                    if now_ts >= expiry {
+                        return false;
+                    }
+                    // RNS 1.6.0–1.6.2 unused-path linger: cull paths never used for
+                    // forwarding or link traffic once their linger window elapses.
+                    if e.used == 0.0 {
+                        let base_linger = if transport_enabled_flag {
+                            UNUSED_PATH_LINGER
+                        } else {
+                            UNUSED_PATH_LINGER_LEAF
+                        };
+                        let linger = if is_slow {
+                            base_linger * PATH_SLOW_LINGER_FACTOR
+                        } else {
+                            base_linger
+                        };
+                        if now_ts > e.timestamp + linger {
+                            return false;
+                        }
+                    }
+                    true
+                });
+                if entries.is_empty() && before > 0 {
                     stale_paths.push(destination_hash.clone());
                 } else if entries.len() != before {
                     cull_dirty = true;
                 }
             }
-            // Apply mode-adjusted expiry for access-point / roaming
-            // interfaces: re-check each remaining entry's attached interface
-            // and remove those that have outlived their mode-specific expiry.
-            let mut ap_roam_stale: Vec<Vec<u8>> = Vec::new();
-            for (destination_hash, entries) in state.path_table.iter_mut() {
-                let before = entries.len();
-                entries.retain(|e| {
-                    let mut expiry = e.expires;
-                    if let Some(ref name) = e.receiving_interface {
-                        if let Some(mode) = interface_modes.get(name) {
-                            if *mode == InterfaceStub::MODE_ACCESS_POINT {
-                                expiry = e.timestamp + AP_PATH_TIME;
-                            } else if *mode == InterfaceStub::MODE_ROAMING {
-                                expiry = e.timestamp + ROAMING_PATH_TIME;
-                            }
-                        }
-                    }
-                    now_ts < expiry
-                });
-                if entries.is_empty() && before > 0 {
-                    ap_roam_stale.push(destination_hash.clone());
-                } else if entries.len() != before {
-                    cull_dirty = true;
+
+            // 2. RNS 1.6.0–1.6.2 path pool cap culling:
+            //    Bound unused remote paths (PATH_POOL_UNUSED_MAX -> PATH_POOL_UNUSED_MIN)
+            //    and used remote paths (PATH_POOL_USED_TARGET), never touching hops == 0.
+            let mut unused_candidates: Vec<(f64, Vec<u8>)> = Vec::new();
+            let mut used_candidates: Vec<(f64, Vec<u8>)> = Vec::new();
+            for (dest_hash, entries) in state.path_table.iter() {
+                if entries.is_empty() || entries.iter().any(|e| e.hops == 0) {
+                    continue;
                 }
+                if let Some(front) = entries.front() {
+                    if front.used == 0.0 {
+                        unused_candidates.push((front.timestamp, dest_hash.clone()));
+                    } else {
+                        used_candidates.push((front.used, dest_hash.clone()));
+                    }
+                }
+            }
+            if unused_candidates.len() > PATH_POOL_UNUSED_MAX {
+                unused_candidates.sort_by(|a, b| a.0.total_cmp(&b.0));
+                let drop_count = unused_candidates.len().saturating_sub(PATH_POOL_UNUSED_MIN);
+                for (_, hash) in unused_candidates.into_iter().take(drop_count) {
+                    stale_paths.push(hash);
+                }
+                cull_dirty = true;
+            }
+            if used_candidates.len() > PATH_POOL_USED_TARGET {
+                used_candidates.sort_by(|a, b| a.0.total_cmp(&b.0));
+                let drop_count = used_candidates.len().saturating_sub(PATH_POOL_USED_TARGET);
+                for (_, hash) in used_candidates.into_iter().take(drop_count) {
+                    stale_paths.push(hash);
+                }
+                cull_dirty = true;
             }
             if cull_dirty {
                 state.path_table_dirty = true;
             }
-            for hash in ap_roam_stale {
-                if !stale_paths.contains(&hash) {
-                    stale_paths.push(hash);
-                }
-            }
 
             let mut stale_discovery = Vec::new();
             for (destination_hash, entry) in state.discovery_path_requests.iter() {
-                if now() > entry.timeout {
+                if now_ts > entry.timeout {
                     stale_discovery.push(destination_hash.clone());
                 }
             }
 
             let mut stale_tunnels = Vec::new();
             let mut tunnel_path_removals: Vec<(Vec<u8>, Vec<Vec<u8>>)> = Vec::new();
-            for (tunnel_id, entry) in state.tunnels.iter_mut() {
-                let expires = match entry.get(IDX_TT_EXPIRES) {
-                    Some(TunnelEntryValue::Expires(expires)) => *expires,
-                    _ => 0.0,
-                };
-                if now() > expires {
-                    stale_tunnels.push(tunnel_id.clone());
-                    continue;
-                }
-                if let Some(TunnelEntryValue::Interface(Some(name))) = entry.get(IDX_TT_IF) {
-                    if !interface_names.contains(name) {
-                        if let Some(entry_if) = entry.get_mut(IDX_TT_IF) {
-                            *entry_if = TunnelEntryValue::Interface(None);
+            let mut newly_disconnected_tunnels: Vec<Vec<u8>> = Vec::new();
+            let mut reconnected_tunnels: Vec<Vec<u8>> = Vec::new();
+            {
+                let TransportState {
+                    tunnels,
+                    tunnel_disconnected_at,
+                    ..
+                } = &mut *state;
+                for (tunnel_id, entry) in tunnels.iter_mut() {
+                    let expires = match entry.get(IDX_TT_EXPIRES) {
+                        Some(TunnelEntryValue::Expires(expires)) => *expires,
+                        _ => 0.0,
+                    };
+                    if now_ts > expires {
+                        stale_tunnels.push(tunnel_id.clone());
+                        continue;
+                    }
+                    let mut iface_present = false;
+                    if let Some(TunnelEntryValue::Interface(Some(name))) = entry.get(IDX_TT_IF) {
+                        if !interface_names.contains(name) {
+                            if let Some(entry_if) = entry.get_mut(IDX_TT_IF) {
+                                *entry_if = TunnelEntryValue::Interface(None);
+                            }
+                        } else {
+                            iface_present = true;
+                        }
+                    }
+                    if iface_present {
+                        reconnected_tunnels.push(tunnel_id.clone());
+                    } else if let Some(&disc_at) = tunnel_disconnected_at.get(tunnel_id) {
+                        if now_ts > disc_at + TUNNEL_RECONNECT_WINDOW {
+                            stale_tunnels.push(tunnel_id.clone());
+                            continue;
+                        }
+                    } else {
+                        newly_disconnected_tunnels.push(tunnel_id.clone());
+                    }
+                    if let Some(TunnelEntryValue::Paths(paths)) = entry.get_mut(IDX_TT_PATHS) {
+                        let mut stale_tunnel_paths = Vec::new();
+                        for (dest_hash, path_entry) in paths.iter() {
+                            let timestamp = match path_entry.get(IDX_PT_TIMESTAMP) {
+                                Some(PathEntryValue::Timestamp(ts)) => *ts,
+                                _ => 0.0,
+                            };
+                            if now_ts > timestamp + DESTINATION_TIMEOUT {
+                                stale_tunnel_paths.push(dest_hash.clone());
+                            }
+                        }
+                        if !stale_tunnel_paths.is_empty() {
+                            tunnel_path_removals.push((tunnel_id.clone(), stale_tunnel_paths));
                         }
                     }
                 }
-                if let Some(TunnelEntryValue::Paths(paths)) = entry.get_mut(IDX_TT_PATHS) {
-                    let mut stale_paths = Vec::new();
-                    for (dest_hash, path_entry) in paths.iter() {
-                        let timestamp = match path_entry.get(IDX_PT_TIMESTAMP) {
-                            Some(PathEntryValue::Timestamp(ts)) => *ts,
-                            _ => 0.0,
-                        };
-                        if now() > timestamp + DESTINATION_TIMEOUT {
-                            stale_paths.push(dest_hash.clone());
-                        }
-                    }
-                    if !stale_paths.is_empty() {
-                        tunnel_path_removals.push((tunnel_id.clone(), stale_paths));
+            }
+            for tid in reconnected_tunnels {
+                state.tunnel_disconnected_at.remove(&tid);
+            }
+            for tid in newly_disconnected_tunnels {
+                state.tunnel_disconnected_at.insert(tid, now_ts);
+            }
+
+            // 3. Bounded announce_rate_table culling (RNS 1.6.0–1.6.2):
+            if now_ts > state.rate_table_last_culled + 60.0
+                || state.announce_rate_table.len() > RATE_TABLE_MAX_ENTRIES
+            {
+                state.announce_rate_table.retain(|_, entry| {
+                    now_ts - entry.last <= RATE_TABLE_RETAIN || now_ts < entry.blocked_until
+                });
+                if state.announce_rate_table.len() > RATE_TABLE_MAX_ENTRIES {
+                    let mut by_age: Vec<(f64, Vec<u8>)> = state
+                        .announce_rate_table
+                        .iter()
+                        .map(|(k, v)| (v.last, k.clone()))
+                        .collect();
+                    by_age.sort_by(|a, b| a.0.total_cmp(&b.0));
+                    let excess = by_age.len().saturating_sub(RATE_TABLE_MAX_ENTRIES);
+                    for (_, k) in by_age.into_iter().take(excess) {
+                        state.announce_rate_table.remove(&k);
                     }
                 }
+                state.rate_table_last_culled = now_ts;
             }
 
             for destination_hash in stale_paths {
@@ -4076,6 +4876,7 @@ impl Transport {
 
             for tunnel_id in stale_tunnels {
                 state.tunnels.remove(&tunnel_id);
+                state.tunnel_disconnected_at.remove(&tunnel_id);
             }
 
             state.tables_last_culled = now();
@@ -4416,7 +5217,14 @@ impl Transport {
                         break;
                     }
                 } else {
-                    // Fresh path — delivery covered, stop here
+                    // Fresh path — mark as used (RNS 1.6.0+ path pool tracking) and stop here
+                    if sent {
+                        if let Some(deque) = state.path_table.get_mut(dest_hash) {
+                            if let Some(mut_entry) = deque.iter_mut().find(|e| e.packet_hash == entry.packet_hash) {
+                                mut_entry.used = outbound_time;
+                            }
+                        }
+                    }
                     break;
                 }
             }
@@ -4540,13 +5348,18 @@ impl Transport {
                     }
 
                     // Don't echo an announce retransmit back to the interface
-                    // it was originally received from.  Matches Python
-                    // Transport.py ~line 1803 / 1821.
+                    // it was originally received from or any interface already
+                    // deduplicated for this announce (RNS 1.6.2).
                     if packet.packet_type == ANNOUNCE {
                         if let Some(ref recv_iface) = packet.receiving_interface {
                             if &interface.name == recv_iface {
                                 should_transmit = false;
                             }
+                        }
+                        if should_transmit
+                            && packet.blocked_interfaces.iter().any(|b| b == &interface.name)
+                        {
+                            should_transmit = false;
                         }
                     }
 
@@ -4629,7 +5442,7 @@ impl Transport {
                             interface.sent_announce();
                         }
                         mark_packet_sent(packet, outbound_time);
-                        sent = true;
+                        let _ = &sent;
                     } else {
                         crate::log(&format!("[OUTBOUND-SKIP] ptype={} iface={}",
                             packet.packet_type, interface.name),
@@ -5470,21 +6283,30 @@ impl Transport {
     }
 
     pub fn blackhole_identity(identity_hash: Vec<u8>, until: Option<f64>, reason: Option<String>) -> bool {
-        let mut state = TRANSPORT.lock().unwrap();
-        state.blackholed_identities.insert(
-            identity_hash.clone(),
-            BlackholeEntry {
-                source: identity_hash,
-                until,
-                reason,
-            },
-        );
+        {
+            let mut state = TRANSPORT.lock().unwrap();
+            state.blackholed_identities.insert(
+                identity_hash.clone(),
+                BlackholeEntry {
+                    source: identity_hash,
+                    until,
+                    reason,
+                },
+            );
+        }
+        Identity::reset_validation_caches();
         true
     }
 
     pub fn unblackhole_identity(identity_hash: Vec<u8>) -> bool {
-        let mut state = TRANSPORT.lock().unwrap();
-        state.blackholed_identities.remove(&identity_hash).is_some()
+        let removed = {
+            let mut state = TRANSPORT.lock().unwrap();
+            state.blackholed_identities.remove(&identity_hash).is_some()
+        };
+        if removed {
+            Identity::reset_validation_caches();
+        }
+        removed
     }
 
     /// Remove path entries for `destination_hash` whose `receiving_interface`
@@ -5515,8 +6337,15 @@ impl Transport {
         removed
     }
 
-    /// No-op in the multi-entry model (path_states dict is removed).
-    pub fn mark_path_responsive(_destination_hash: &[u8]) -> bool {
+    /// Mark path as recently used (RNS 1.6.0+ path pool usage tracking).
+    pub fn mark_path_responsive(destination_hash: &[u8]) -> bool {
+        let mut state = TRANSPORT.lock().unwrap();
+        if let Some(deque) = state.path_table.get_mut(destination_hash) {
+            let now_ts = now();
+            for entry in deque.iter_mut() {
+                entry.used = now_ts;
+            }
+        }
         true
     }
 
@@ -5718,7 +6547,9 @@ impl Transport {
         }
         // IFAC flag check: if interface doesn't have IFAC, drop packets with IFAC flag
         if raw.len() > 2 && (raw[0] & 0x80) == 0x80 {
-            // IFAC flag set but we don't have IFAC configured - drop
+            if let Some(ref iface_name) = receiving_interface {
+                Transport::record_ifac_violation(iface_name);
+            }
             crate::log(&format!("inbound_raw IFAC drop len={} ptype={}", raw.len(), raw_ptype_str), crate::LOG_NOTICE, false, false);
             return false;
         }
@@ -5740,31 +6571,49 @@ impl Transport {
         // /memories/repo/rfed-tcp-watchdog-failure.md).
         if let Some(ref recv_iface) = packet.receiving_interface {
             let now_secs = now();
-            if let Ok(mut state) = TRANSPORT.lock() {
-                if let Some(iface) = state.interfaces.iter_mut().find(|i| &i.name == recv_iface) {
-                    iface.last_inbound_at = now_secs;
-                }
-                if let Some(iface) = state.local_client_interfaces.iter_mut().find(|i| &i.name == recv_iface) {
-                    iface.last_inbound_at = now_secs;
-                }
+            let mut state = TRANSPORT.lock().unwrap();
+            if let Some(iface) = state.interfaces.iter_mut().find(|i| &i.name == recv_iface) {
+                iface.last_inbound_at = now_secs;
+            }
+            if let Some(iface) = state.local_client_interfaces.iter_mut().find(|i| &i.name == recv_iface) {
+                iface.last_inbound_at = now_secs;
             }
         }
         // RNS/Transport.py:1805 — an announce frame larger than Reticulum.MTU
         // is a protocol violation and is dropped before any validation work is
         // spent on it. Signature validation over an oversized announce is
         // exactly the work an attacker wants us to do.
-        if packet.packet_type == ANNOUNCE && packet.raw.len() > crate::reticulum::MTU {
-            crate::log(
-                &format!(
-                    "Excessive announce packet frame size of {} bytes on {}, dropping it",
-                    packet.raw.len(),
-                    packet.receiving_interface.as_deref().unwrap_or("?")
-                ),
-                crate::LOG_DEBUG,
-                false,
-                false,
-            );
-            return false;
+        if packet.packet_type == ANNOUNCE {
+            if packet.raw.len() > crate::reticulum::MTU {
+                if let Some(ref iface_name) = packet.receiving_interface {
+                    Transport::record_protocol_violation(iface_name, "announce frame exceeds MTU");
+                }
+                crate::log(
+                    &format!(
+                        "Excessive announce packet frame size of {} bytes on {}, dropping it",
+                        packet.raw.len(),
+                        packet.receiving_interface.as_deref().unwrap_or("?")
+                    ),
+                    crate::LOG_DEBUG,
+                    false,
+                    false,
+                );
+                return false;
+            }
+            // RNS 1.6.2: HEADER_1 announces must leave 16 bytes of transport-header
+            // headroom so relays can promote HEADER_1 -> HEADER_2 within MTU.
+            if packet.header_type == crate::packet::HEADER_1
+                && crate::reticulum::MTU.saturating_sub(packet.raw.len())
+                    < crate::reticulum::TRUNCATED_HASHLENGTH / 8
+            {
+                if let Some(ref iface_name) = packet.receiving_interface {
+                    Transport::record_protocol_violation(
+                        iface_name,
+                        "HEADER_1 announce lacks transport-header MTU headroom",
+                    );
+                }
+                return false;
+            }
         }
 
         // Early-drop: when drop_announces is enabled, silently discard
@@ -5920,6 +6769,9 @@ impl Transport {
         };
 
         if !filter_pass {
+            if let Some(ref iface_name) = packet.receiving_interface {
+                Transport::record_packet_filter_hit(iface_name, packet.raw.len());
+            }
             crate::log(&format!("Inbound FILTERED ptype={} ctx={}", packet.packet_type, packet.context), crate::LOG_NOTICE, false, false);
             return false;
         }
@@ -5927,6 +6779,25 @@ impl Transport {
         // gate Plain/Group forwarding (hops <= 1). Python parity:
         // RNS/Transport.py increments hops after packet_filter().
         packet.hops = packet.hops.saturating_add(1);
+
+        // RNS 1.6.2 global & per-interface hop limiter
+        {
+            let iface_hop_limit = packet.receiving_interface.as_deref().and_then(|name| {
+                let state = TRANSPORT.lock().unwrap();
+                state
+                    .interfaces
+                    .iter()
+                    .find(|i| i.name == name)
+                    .and_then(|i| i.hop_limiter)
+            });
+            let effective_hop_limit = iface_hop_limit.unwrap_or_else(Transport::hop_limiter);
+            if packet.hops > effective_hop_limit {
+                if let Some(ref iface_name) = packet.receiving_interface {
+                    Transport::record_hop_limiter_hit(iface_name, packet.raw.len());
+                }
+                return false;
+            }
+        }
         crate::log(&format!("[POST-FILTER] ptype={} dest={} dtype={:?} ctx={} hops={} — filter passed",
             packet.packet_type,
             packet.destination_hash.as_ref().map(|h| crate::hexrep(h, false)).unwrap_or_default(),
@@ -5961,68 +6832,160 @@ impl Transport {
 
         let mut announce_should_add = false;
         if packet.packet_type == ANNOUNCE {
+            // RNS 1.6.2 early announce destination-type hash pre-filtering (zero-alloc slice)
+            let min_announce_len = (crate::identity::KEYSIZE / 8)
+                + (crate::identity::NAME_HASH_LENGTH / 8)
+                + 10
+                + (crate::identity::SIGLENGTH / 8);
+            if packet.data.len() < min_announce_len {
+                if let Some(ref iface_name) = packet.receiving_interface {
+                    Transport::record_protocol_violation(iface_name, "truncated announce payload");
+                }
+            } else {
+                let nh_start = crate::identity::KEYSIZE / 8;
+                let nh_end = nh_start + crate::identity::NAME_HASH_LENGTH / 8;
+                let mut name_hash = [0u8; 10];
+                name_hash.copy_from_slice(&packet.data[nh_start..nh_end]);
 
-            announce_should_add = true;
-            if packet.data.len() >= (crate::identity::KEYSIZE / 8) {
-                // Fast-path dedup: if we've already Ed25519-validated an
-                // announce with this exact packet_hash, skip the expensive
-                // verify call. Same packet_hash ⇒ identical bytes ⇒ identical
-                // signature ⇒ guaranteed valid. The cache is bounded by the
-                // packet_hashlist rotation policy.
-                let already_validated = packet.packet_hash.as_ref().map(|h| {
-                    let s = TRANSPORT.lock().unwrap();
-                    s.validated_announce_hashes.contains(h)
-                        || s.validated_announce_hashes_prev.contains(h)
-                }).unwrap_or(false);
-
-                let valid = if already_validated {
-                    crate::announce_log::count_dedup_skipped();
-                    true
-                } else {
-                    let pub_key = packet.data[..(crate::identity::KEYSIZE / 8)].to_vec();
-                    Identity::validate_announce(
-                        &packet.data,
-                        packet.destination_hash.as_ref().map(|v| v.as_slice()),
-                        Some(&pub_key),
-                        packet.context_flag,
+                let (type_allowed, effective_dest_cost, is_local_client) = {
+                    let state = TRANSPORT.lock().unwrap();
+                    let allowed = Self::is_destination_type_allowed(&state, &name_hash);
+                    let iface_cost = packet
+                        .receiving_interface
+                        .as_deref()
+                        .and_then(|name| state.interfaces.iter().find(|i| i.name == name))
+                        .and_then(|i| i.destination_cost);
+                    let local_client = packet
+                        .receiving_interface
+                        .as_deref()
+                        .map(|name| Transport::is_local_client_interface_locked(&state, name))
+                        .unwrap_or(false);
+                    (
+                        allowed,
+                        iface_cost.unwrap_or_else(Transport::destination_cost),
+                        local_client,
                     )
                 };
 
-                if !valid {
-                    crate::announce_log::count_invalid();
-                    if crate::announce_log::is_whitelisted(packet.destination_hash.as_deref()) {
-                        crate::log(&format!("Announce INVALID dest={}", packet.destination_hash.as_ref().map(|h| crate::hexrep(h, false)).unwrap_or_default()), crate::LOG_NOTICE, false, false);
+                if !type_allowed {
+                    if let Some(ref iface_name) = packet.receiving_interface {
+                        let mut state = TRANSPORT.lock().unwrap();
+                        if let Some(iface) = state.interfaces.iter_mut().find(|i| &i.name == iface_name) {
+                            iface.afrxc = iface.afrxc.saturating_add(1);
+                            iface.frxb = iface.frxb.saturating_add(packet.raw.len() as u64);
+                        }
                     }
                     announce_should_add = false;
                 } else {
-                    crate::announce_log::count_valid();
-                    if crate::announce_log::is_whitelisted(packet.destination_hash.as_deref()) {
-                        crate::log(&format!("Announce VALID dest={}", packet.destination_hash.as_ref().map(|h| crate::hexrep(h, false)).unwrap_or_default()), crate::LOG_NOTICE, false, false);
-                    }
-                    // Remember this packet_hash as validated so subsequent
-                    // duplicates short-circuit the Ed25519 verify above.
-                    if !already_validated {
-                        if let Some(h) = packet.packet_hash.clone() {
-                            TRANSPORT.lock().unwrap().validated_announce_hashes.insert(h);
-                        }
-                    }
-                }
-            }
+                    let stamps_enabled = Transport::stamps_enabled();
+                    let enforce_stamps = !is_local_client
+                        && stamps_enabled
+                        && Transport::stamps_enforced();
+                    let blackholed_ids: HashSet<Vec<u8>> = {
+                        let state = TRANSPORT.lock().unwrap();
+                        state.blackholed_identities.keys().cloned().collect()
+                    };
+                    let dest_hash_slice = packet.destination_hash.as_deref().unwrap_or(&[]);
+                    let validation = Identity::validate_announce_162(
+                        &packet.data,
+                        dest_hash_slice,
+                        packet.packet_hash.as_deref(),
+                        packet.context_flag,
+                        effective_dest_cost,
+                        stamps_enabled,
+                        enforce_stamps,
+                        &blackholed_ids,
+                    );
 
-            if announce_should_add {
-                if let (Some(destination_hash), Some(announced_identity)) = (
-                    packet.destination_hash.as_deref(),
-                    Self::extract_announce_identity(&packet),
-                ) {
-                    if let Ok(public_key) = announced_identity.get_public_key() {
-                        let app_data_for_remember = Self::extract_announce_app_data(&packet);
-                        let _ = Identity::remember_destination(
-                            destination_hash,
-                            &public_key,
-                            app_data_for_remember,
-                        );
-                        if let Some(ratchet) = Self::extract_announce_ratchet(&packet) {
-                            let _ = Identity::remember_ratchet(destination_hash, &ratchet);
+                    match validation {
+                        crate::identity::AnnounceValidationResult::Valid(info) => {
+                            crate::announce_log::count_valid();
+                            if crate::announce_log::is_whitelisted(packet.destination_hash.as_deref()) {
+                                crate::log(
+                                    &format!(
+                                        "Announce VALID dest={}",
+                                        packet
+                                            .destination_hash
+                                            .as_ref()
+                                            .map(|h| crate::hexrep(h, false))
+                                            .unwrap_or_default()
+                                    ),
+                                    crate::LOG_NOTICE,
+                                    false,
+                                    false,
+                                );
+                            }
+                            announce_should_add = true;
+                            if let Some(destination_hash) = packet.destination_hash.as_deref() {
+                                let _ = Identity::remember_destination_162(
+                                    destination_hash,
+                                    &info.public_key,
+                                    info.app_data,
+                                    info.stamp,
+                                    info.stamp_value.unwrap_or(0.0),
+                                    info.lr_cost,
+                                );
+                                if let Some(ref ratchet_bytes) = info.ratchet {
+                                    let _ = Identity::remember_ratchet(destination_hash, ratchet_bytes);
+                                }
+                            }
+                        }
+                        crate::identity::AnnounceValidationResult::NoStamp => {
+                            crate::announce_log::count_invalid();
+                            if let Some(ref iface_name) = packet.receiving_interface {
+                                Transport::record_protocol_violation(
+                                    iface_name,
+                                    "unstamped announce rejected",
+                                );
+                                let mut state = TRANSPORT.lock().unwrap();
+                                if let Some(iface) = state.interfaces.iter_mut().find(|i| &i.name == iface_name) {
+                                    iface.afrxc = iface.afrxc.saturating_add(1);
+                                }
+                            }
+                            announce_should_add = false;
+                        }
+                        crate::identity::AnnounceValidationResult::InvalidStamp { .. } => {
+                            crate::announce_log::count_invalid();
+                            if let Some(ref iface_name) = packet.receiving_interface {
+                                Transport::record_protocol_violation(
+                                    iface_name,
+                                    "under-costed or invalid announce stamp rejected",
+                                );
+                                let mut state = TRANSPORT.lock().unwrap();
+                                if let Some(iface) = state.interfaces.iter_mut().find(|i| &i.name == iface_name) {
+                                    iface.afrxc = iface.afrxc.saturating_add(1);
+                                }
+                            }
+                            announce_should_add = false;
+                        }
+                        crate::identity::AnnounceValidationResult::Blackholed => {
+                            crate::announce_log::count_invalid();
+                            if let Some(ref iface_name) = packet.receiving_interface {
+                                let mut state = TRANSPORT.lock().unwrap();
+                                if let Some(iface) = state.interfaces.iter_mut().find(|i| &i.name == iface_name) {
+                                    iface.afrxc = iface.afrxc.saturating_add(1);
+                                }
+                            }
+                            announce_should_add = false;
+                        }
+                        crate::identity::AnnounceValidationResult::Invalid => {
+                            crate::announce_log::count_invalid();
+                            if crate::announce_log::is_whitelisted(packet.destination_hash.as_deref()) {
+                                crate::log(
+                                    &format!(
+                                        "Announce INVALID dest={}",
+                                        packet
+                                            .destination_hash
+                                            .as_ref()
+                                            .map(|h| crate::hexrep(h, false))
+                                            .unwrap_or_default()
+                                    ),
+                                    crate::LOG_NOTICE,
+                                    false,
+                                    false,
+                                );
+                            }
+                            announce_should_add = false;
                         }
                     }
                 }
@@ -6194,6 +7157,16 @@ impl Transport {
                                 }
                             }
 
+                            // RNS 1.6.2: track every interface that has already heard/relayed
+                            // this queued announce so outbound() won't echo it back there.
+                            if let Some(ref recv_if) = packet.receiving_interface {
+                                if let Some(AnnounceEntryValue::DedupInterfaces(set)) =
+                                    announce_entry.get_mut(IDX_AT_DEDUP_IFS)
+                                {
+                                    set.insert(recv_if.clone());
+                                }
+                            }
+
                             if packet.hops > 0 && packet.hops > entry_hops && retries > 0 {
                                 if now() < retransmit_timeout {
                                     remove_entry = true;
@@ -6285,6 +7258,7 @@ impl Transport {
                             expires,
                             receiving_interface: packet.receiving_interface.clone(),
                             packet_hash: packet_hash.clone(),
+                            used: 0.0,
                         };
 
                         // Insert: get or create deque, dedup by ROUTE, push_front,
@@ -6469,16 +7443,21 @@ impl Transport {
                             } else {
                                 (now() + (rand::random::<f64>() * PATHFINDER_RW), 0)
                             };
+                            let mut dedup_ifs = HashSet::new();
+                            if let Some(ref recv_if) = packet.receiving_interface {
+                                dedup_ifs.insert(recv_if.clone());
+                            }
                             let announce_entry = vec![
                                 AnnounceEntryValue::Timestamp(now()),
                                 AnnounceEntryValue::RetransmitTimeout(initial_timeout),
                                 AnnounceEntryValue::Retries(initial_retries),
                                 AnnounceEntryValue::ReceivedFrom(received_from),
                                 AnnounceEntryValue::Hops(packet.hops),
-                                AnnounceEntryValue::Packet(packet.clone()),
+                                AnnounceEntryValue::Packet(Box::new(packet.clone())),
                                 AnnounceEntryValue::LocalRebroadcasts(0),
                                 AnnounceEntryValue::BlockRebroadcasts(block_rebroadcasts),
                                 AnnounceEntryValue::AttachedInterface(None),
+                                AnnounceEntryValue::DedupInterfaces(dedup_ifs),
                             ];
                             state.announce_table.insert(destination_hash.clone(), announce_entry);
                         }
@@ -7344,7 +8323,8 @@ impl Transport {
         let _ = requestor_transport_id;
 
         // Record dedup timestamp synchronously, before queueing.
-        if let Ok(mut state) = TRANSPORT.lock() {
+        {
+            let mut state = TRANSPORT.lock().unwrap();
             state
                 .path_requests
                 .insert(destination_hash_owned.clone(), now());
@@ -7353,19 +8333,52 @@ impl Transport {
         let dest_for_job = destination_hash_owned;
         spawn_transport_task(move || {
             let request_tag = request_tag.unwrap_or_else(|| Identity::get_random_hash());
-            let path_request_data = {
+            let stamp_prs = Transport::stamps_enabled() && Transport::stamp_prs();
+            let mut path_request_data = {
                 let state = TRANSPORT.lock().unwrap();
-                let mut data = dest_for_job.clone();
-                if state.transport_enabled {
+                let mut data = Vec::with_capacity(if stamp_prs { PR_STAMPED_LENGTH } else { PR_LENGTH });
+                data.extend_from_slice(&dest_for_job);
+                if state.transport_enabled || stamp_prs {
                     if let Some(identity) = &state.identity {
                         if let Some(hash) = identity.hash.as_ref() {
                             data.extend_from_slice(hash);
+                        } else if stamp_prs {
+                            data.extend_from_slice(&[0u8; 16]);
                         }
+                    } else if stamp_prs {
+                        data.extend_from_slice(&[0u8; 16]);
                     }
                 }
                 data.extend_from_slice(&request_tag);
                 data
             };
+
+            if stamp_prs {
+                let target_value = Transport::pr_value();
+                let timeout = Transport::pr_stamp_timeout();
+                if let Some(stamp) = Transport::stamp_path_request(
+                    &dest_for_job,
+                    &request_tag,
+                    target_value,
+                    timeout,
+                ) {
+                    path_request_data.push(crate::identity::EXTPAYLOADMARKER);
+                    path_request_data.push(0x00);
+                    path_request_data.extend_from_slice(&stamp);
+                } else {
+                    crate::log(
+                        &format!(
+                            "Could not generate path request stamp for {} within {:.2}s, aborting PR",
+                            crate::hexrep(&dest_for_job, true),
+                            timeout
+                        ),
+                        crate::LOG_WARNING,
+                        false,
+                        false,
+                    );
+                    return;
+                }
+            }
 
             let path_request_destination = Destination::new_outbound(
                 None,
@@ -7712,6 +8725,7 @@ pub(crate) mod tests {
         saved_packet_hashlist: std::collections::HashSet<Vec<u8>>,
         saved_packet_hashlist_prev: std::collections::HashSet<Vec<u8>>,
         saved_identity: Option<Identity>,
+        _stamp_guard: TestStampGuard,
     }
 
     /// Takes a test's link out of the runtime registry when the test ends.
@@ -7737,6 +8751,7 @@ pub(crate) mod tests {
 
     impl ReceiptStateRestore {
         fn new() -> Self {
+            let stamp_guard = TestStampGuard::legacy_disabled();
             let mut state = TRANSPORT.lock().unwrap();
             let saved = std::mem::take(&mut state.receipts);
             let saved_destinations = std::mem::take(&mut state.destinations);
@@ -7749,19 +8764,19 @@ pub(crate) mod tests {
                 saved_packet_hashlist,
                 saved_packet_hashlist_prev,
                 saved_identity,
+                _stamp_guard: stamp_guard,
             }
         }
     }
 
     impl Drop for ReceiptStateRestore {
         fn drop(&mut self) {
-            if let Ok(mut state) = TRANSPORT.lock() {
-                state.receipts = std::mem::take(&mut self.saved);
-                state.destinations = std::mem::take(&mut self.saved_destinations);
-                state.packet_hashlist = std::mem::take(&mut self.saved_packet_hashlist);
-                state.packet_hashlist_prev = std::mem::take(&mut self.saved_packet_hashlist_prev);
-                state.identity = self.saved_identity.clone();
-            }
+            let mut state = TRANSPORT.lock().unwrap();
+            state.receipts = std::mem::take(&mut self.saved);
+            state.destinations = std::mem::take(&mut self.saved_destinations);
+            state.packet_hashlist = std::mem::take(&mut self.saved_packet_hashlist);
+            state.packet_hashlist_prev = std::mem::take(&mut self.saved_packet_hashlist_prev);
+            state.identity = self.saved_identity.clone();
         }
     }
 
@@ -8022,7 +9037,7 @@ pub(crate) mod tests {
         let _restore = ReceiptStateRestore::new();
 
         let proving_identity = Identity::new(true);
-        let mut receipt = make_receipt(0x55, crate::packet::PacketReceipt::SENT);
+        let receipt = make_receipt(0x55, crate::packet::PacketReceipt::SENT);
 
         let callback_hits = Arc::new(AtomicUsize::new(0));
         let callback_hits_clone = callback_hits.clone();
@@ -8711,6 +9726,7 @@ pub(crate) mod tests {
                 expires: now() + 3600.0,
                 receiving_interface: Some("dead-iface".to_string()),
                 packet_hash: vec![0xAB; crate::identity::HASHLENGTH / 8],
+                used: 0.0,
             });
             state.path_table.insert(dest_hash.clone(), deque);
         }
@@ -9249,6 +10265,7 @@ pub(crate) mod tests {
             admit_route(deque, PathEntry {
                 timestamp: now(), next_hop: next_hop.clone(), hops: 2, expires,
                 receiving_interface: Some(old_iface.to_string()), packet_hash: vec![1; 32],
+                used: 0.0,
             });
             Transport::record_tunnel_path(&mut state, Some(old_iface), &dest, &next_hop, 2, expires, Some(vec![7; 10]), &[1; 32]);
             let entry = state.tunnels.get(&tunnel_id).expect("tunnel");
@@ -9445,6 +10462,7 @@ pub(crate) mod tests {
                 expires: now() + 3600.0,
                 receiving_interface: Some(outbound_iface_name.to_string()),
                 packet_hash: Vec::new(),
+                used: 0.0,
             });
             state.path_table.insert(dest_hash.clone(), deque);
         }
@@ -9989,6 +11007,7 @@ pub(crate) mod tests {
             expires: now_ts + 3600.0,
             receiving_interface: Some(iface.to_string()),
             packet_hash: vec![hops; 32],
+            used: 0.0,
         };
         let mut table: HashMap<Vec<u8>, VecDeque<PathEntry>> = HashMap::new();
         table.insert(dest.clone(), VecDeque::from(vec![route("MichMesh", 1), route("rns.sofia", 2)]));
@@ -10289,6 +11308,7 @@ pub(crate) mod tests {
             let mut state = TRANSPORT.lock().unwrap();
             if let Some(i) = state.interfaces.iter_mut().find(|i| i.name == iface_a) { i.own_announce_allowed_at = 0.0; }
         }
+        app_copy.reset_announce_timebase_for_test();
         app_copy
             .announce(None, false, Some(iface_a.to_string()), None, true)
             .expect("application announce");
@@ -11429,9 +12449,8 @@ pub(crate) mod tests {
     }
     impl Drop for InterfacesRestore {
         fn drop(&mut self) {
-            if let Ok(mut state) = TRANSPORT.lock() {
-                state.interfaces = std::mem::take(&mut self.saved);
-            }
+            let mut state = TRANSPORT.lock().unwrap();
+            state.interfaces = std::mem::take(&mut self.saved);
         }
     }
 
@@ -11852,7 +12871,7 @@ pub(crate) mod tests {
         let _restore = ReceiptStateRestore::new();
 
         let local_identity = Identity::new(true);
-        let local_hash = local_identity.hash.clone().unwrap();
+        let _local_hash = local_identity.hash.clone().unwrap();
 
         let local_iface_name = "Client on Local TCP [127.0.0.1:55555]".to_string();
         let wan_iface_name = "PostInterface Bridge".to_string();
@@ -12011,6 +13030,7 @@ pub(crate) mod tests {
             expires: now_ts + DESTINATION_TIMEOUT,
             receiving_interface,
             packet_hash: vec![0xAB; 16],
+            used: 0.0,
         }
     }
 
@@ -13113,6 +14133,7 @@ pub(crate) mod tests {
                 expires: 0.0,
                 receiving_interface: Some(ROUTE_A.to_string()),
                 packet_hash: Vec::new(),
+                used: 0.0,
             };
             let routes: VecDeque<PathEntry> = vec![route].into();
             let seen: VecDeque<[u8; RANDOM_BLOB_LEN]> = vec![EmissionFixture::blob(1, 1000)].into();
@@ -13148,10 +14169,12 @@ pub(crate) mod tests {
             saved_interfaces: Vec<InterfaceStub>,
             saved_local_clients: Vec<InterfaceStub>,
             saved_transport_enabled: bool,
+            _stamp_guard: TestStampGuard,
         }
 
         impl Fixture {
             fn new(requesting_mode: u8) -> Self {
+                let stamp_guard = TestStampGuard::legacy_disabled();
                 let captured = Arc::new(Mutex::new(Vec::new()));
                 let mut state = TRANSPORT.lock().unwrap();
                 let saved_interfaces = std::mem::take(&mut state.interfaces);
@@ -13171,7 +14194,7 @@ pub(crate) mod tests {
                 }
                 drop(state);
                 install_sync_outbound_handler(OTHER_IFACE, captured.clone());
-                Fixture { captured, saved_interfaces, saved_local_clients, saved_transport_enabled }
+                Fixture { captured, saved_interfaces, saved_local_clients, saved_transport_enabled, _stamp_guard: stamp_guard }
             }
 
             /// Every path request leaves through the single FIFO transport-task
@@ -13378,10 +14401,12 @@ pub(crate) mod tests {
             saved_tags: Vec<Vec<u8>>,
             saved_tags_set: HashSet<Vec<u8>>,
             saved_tags_prev: HashSet<Vec<u8>>,
+            _stamp_guard: TestStampGuard,
         }
 
         impl Fixture {
             fn new() -> Self {
+                let stamp_guard = TestStampGuard::legacy_disabled();
                 let captured = Arc::new(Mutex::new(Vec::new()));
                 let own = Destination::new_inbound(
                     None,
@@ -13419,6 +14444,7 @@ pub(crate) mod tests {
                     saved_tags,
                     saved_tags_set,
                     saved_tags_prev,
+                    _stamp_guard: stamp_guard,
                 }
             }
 
@@ -13456,13 +14482,12 @@ pub(crate) mod tests {
         impl Drop for Fixture {
             fn drop(&mut self) {
                 uninstall_sync_outbound_handler(PR_IFACE);
-                if let Ok(mut state) = TRANSPORT.lock() {
-                    state.interfaces = std::mem::take(&mut self.saved_interfaces);
-                    state.destinations = std::mem::take(&mut self.saved_destinations);
-                    state.discovery_pr_tags = std::mem::take(&mut self.saved_tags);
-                    state.discovery_pr_tags_set = std::mem::take(&mut self.saved_tags_set);
-                    state.discovery_pr_tags_prev = std::mem::take(&mut self.saved_tags_prev);
-                }
+                let mut state = TRANSPORT.lock().unwrap();
+                state.interfaces = std::mem::take(&mut self.saved_interfaces);
+                state.destinations = std::mem::take(&mut self.saved_destinations);
+                state.discovery_pr_tags = std::mem::take(&mut self.saved_tags);
+                state.discovery_pr_tags_set = std::mem::take(&mut self.saved_tags_set);
+                state.discovery_pr_tags_prev = std::mem::take(&mut self.saved_tags_prev);
             }
         }
 
@@ -13878,6 +14903,7 @@ mod route_eviction_tests {
             expires: ts + 1_000_000.0,
             receiving_interface: Some(iface.to_string()),
             packet_hash: vec![0u8; 32],
+            used: 0.0,
         }
     }
 

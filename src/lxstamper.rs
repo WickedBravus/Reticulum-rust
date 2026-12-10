@@ -39,7 +39,7 @@ use once_cell::sync::Lazy;
 use rand::rngs::OsRng;
 use rand::RngCore;
 use rmp::encode::write_uint;
-use sha2::Sha256;
+use sha2::{Digest, Sha256};
 
 use crate::identity::{full_hash, HASHLENGTH};
 use crate::{host_os, log, LOG_DEBUG, LOG_ERROR, LOG_WARNING};
@@ -103,24 +103,28 @@ pub fn stamp_workblock(material: &[u8], expand_rounds: u32) -> Vec<u8> {
     workblock
 }
 
-/// Number of leading zero bits in `full_hash(workblock || stamp)`.
-pub fn stamp_value(workblock: &[u8], stamp: &[u8]) -> u32 {
-    let mut material = Vec::with_capacity(workblock.len() + stamp.len());
-    material.extend_from_slice(workblock);
-    material.extend_from_slice(stamp);
-    let hash = full_hash(&material);
-
+/// Compute leading zero bits of `digest`.
+#[inline]
+fn leading_zero_bits(digest: &[u8; 32]) -> u32 {
     let mut value = 0u32;
-    for byte in hash.iter() {
-        if *byte == 0 {
+    for &byte in digest.iter() {
+        if byte == 0 {
             value += 8;
         } else {
             value += byte.leading_zeros();
             break;
         }
     }
-
     value
+}
+
+/// Number of leading zero bits in `full_hash(workblock || stamp)` (zero heap allocations).
+pub fn stamp_value(workblock: &[u8], stamp: &[u8]) -> u32 {
+    let mut hasher = Sha256::new();
+    hasher.update(workblock);
+    hasher.update(stamp);
+    let hash: [u8; 32] = hasher.finalize().into();
+    leading_zero_bits(&hash)
 }
 
 /// Whether `stamp` meets `required_value` against `workblock`.
@@ -176,7 +180,8 @@ fn job_simple(stamp_cost: u32, workblock: &[u8], material: &[u8]) -> (Option<Vec
 
     let rounds_start = Instant::now();
     let mut rounds = 0u64;
-    let mut stamp = vec![0u8; STAMP_SIZE];
+    let mut stamp = [0u8; STAMP_SIZE];
+    let base_hasher = Sha256::new_with_prefix(workblock);
 
     let stop_flag = Arc::new(AtomicBool::new(false));
     if let Ok(mut jobs) = ACTIVE_JOBS.lock() {
@@ -187,11 +192,14 @@ fn job_simple(stamp_cost: u32, workblock: &[u8], material: &[u8]) -> (Option<Vec
         OsRng.fill_bytes(&mut stamp);
         rounds += 1;
 
-        if stamp_valid(&stamp, stamp_cost, workblock) {
+        let mut h = base_hasher.clone();
+        h.update(stamp);
+        let digest: [u8; 32] = h.finalize().into();
+        if leading_zero_bits(&digest) >= stamp_cost {
             break;
         }
 
-        if stop_flag.load(Ordering::SeqCst) {
+        if stop_flag.load(Ordering::Relaxed) {
             if let Ok(mut jobs) = ACTIVE_JOBS.lock() { jobs.remove(material); }
             return (None, rounds);
         }
@@ -205,15 +213,16 @@ fn job_simple(stamp_cost: u32, workblock: &[u8], material: &[u8]) -> (Option<Vec
     }
 
     if let Ok(mut jobs) = ACTIVE_JOBS.lock() { jobs.remove(material); }
-    (Some(stamp), rounds)
+    (Some(stamp.to_vec()), rounds)
 }
 
 fn job_parallel(stamp_cost: u32, workblock: &[u8], material: &[u8]) -> (Option<Vec<u8>>, u64) {
     let cores = thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
-    let jobs_count = if cores <= 12 { cores } else { cores / 2 };
+    let jobs_count = (if cores <= 12 { cores } else { cores / 2 }).max(1);
     let stop_flag = Arc::new(AtomicBool::new(false));
-    let (tx, rx) = mpsc::channel();
-    let rounds_total = Arc::new(Mutex::new(0u64));
+    let (tx, rx) = mpsc::channel::<[u8; STAMP_SIZE]>();
+    let rounds_total = std::sync::atomic::AtomicU64::new(0);
+    let base_hasher = Sha256::new_with_prefix(workblock);
 
     if let Ok(mut jobs) = ACTIVE_JOBS.lock() {
         jobs.insert(material.to_vec(), Arc::clone(&stop_flag));
@@ -221,45 +230,52 @@ fn job_parallel(stamp_cost: u32, workblock: &[u8], material: &[u8]) -> (Option<V
 
     log(format!("Starting {jobs_count} stamp generation workers"), LOG_DEBUG, false, false);
 
-    for _ in 0..jobs_count {
-        let stop = Arc::clone(&stop_flag);
-        let sender = tx.clone();
-        let wb = workblock.to_vec();
-        let rounds_acc = Arc::clone(&rounds_total);
-        thread::spawn(move || {
-            let mut local_rounds = 0u64;
-            let mut stamp = vec![0u8; STAMP_SIZE];
-            while !stop.load(Ordering::SeqCst) {
-                OsRng.fill_bytes(&mut stamp);
-                local_rounds += 1;
-                if stamp_valid(&stamp, stamp_cost, &wb) {
-                    stop.store(true, Ordering::SeqCst);
-                    let _ = sender.send(stamp.clone());
-                    break;
+    // Use scoped threads so every worker is deterministically joined before returning
+    // (zero leaked threads or runaway CPU after finding a stamp or cancellation).
+    let stamp = thread::scope(|s| {
+        for _ in 0..jobs_count {
+            let stop = Arc::clone(&stop_flag);
+            let sender = tx.clone();
+            let base = base_hasher.clone();
+            let total_ref = &rounds_total;
+            s.spawn(move || {
+                let mut local_rounds = 0u64;
+                let mut seed = [0u8; STAMP_SIZE];
+                OsRng.fill_bytes(&mut seed);
+                let mut counter: u64 = u64::from_le_bytes([
+                    seed[0], seed[1], seed[2], seed[3], seed[4], seed[5], seed[6], seed[7],
+                ]);
+                let mut candidate = seed;
+
+                while !stop.load(Ordering::Relaxed) {
+                    for _ in 0..256u32 {
+                        counter = counter.wrapping_add(1);
+                        candidate[..8].copy_from_slice(&counter.to_le_bytes());
+                        local_rounds += 1;
+
+                        let mut h = base.clone();
+                        h.update(candidate);
+                        let digest: [u8; 32] = h.finalize().into();
+                        if leading_zero_bits(&digest) >= stamp_cost {
+                            stop.store(true, Ordering::Release);
+                            let _ = sender.send(candidate);
+                            total_ref.fetch_add(local_rounds, Ordering::Relaxed);
+                            return;
+                        }
+                    }
                 }
-            }
-            if let Ok(mut total) = rounds_acc.lock() {
-                *total += local_rounds;
-            }
-        });
-    }
-    drop(tx);
+                total_ref.fetch_add(local_rounds, Ordering::Relaxed);
+            });
+        }
+        drop(tx);
 
-    // Wait for a worker's stamp for as long as the search takes, as the
-    // reference does (LXMF LXStamper.job_linux, `result_queue.get()`). The
-    // search ends one of two ways: a worker finds a stamp and sends it, or the
-    // work is cancelled (cancel_work), every worker leaves its loop without
-    // sending, the last sender drops, and recv() returns an error, read as no
-    // stamp. Until 2026-11-18 this gave up after 30 s, which the reference
-    // never does: on iOS, where this path runs, a propagation stamp slowed by
-    // other work came back as none, so a message to a distro went without its
-    // copy for the distro's offline devices, and the same limit could fail the
-    // router's own stamp and so the message.
-    let stamp = rx.recv().ok();
-    stop_flag.store(true, Ordering::SeqCst);
+        let found = rx.recv().ok().map(|a| a.to_vec());
+        stop_flag.store(true, Ordering::Release);
+        found
+    });
+
     if let Ok(mut jobs) = ACTIVE_JOBS.lock() { jobs.remove(material); }
-
-    let total_rounds = rounds_total.lock().map(|g| *g).unwrap_or(0);
+    let total_rounds = rounds_total.load(Ordering::Relaxed);
     (stamp, total_rounds)
 }
 

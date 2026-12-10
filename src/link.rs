@@ -6,11 +6,10 @@ use rand::RngCore;
 use rmp_serde::{decode::from_slice, encode::to_vec};
 use rmpv::decode::read_value as rmpv_read_value;
 use rmpv::encode::write_value as rmpv_write_value;
-use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, mpsc};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH, Duration, Instant};
+use std::time::{SystemTime, UNIX_EPOCH, Duration};
 use std::thread;
 use x25519_dalek::{StaticSecret as X25519PrivateKey, PublicKey as X25519PublicKey};
 use ed25519_dalek::{PublicKey as Ed25519PublicKey, Signature, Signer, Verifier};
@@ -135,9 +134,6 @@ fn oneshot<T>() -> (Reply<T>, mpsc::Receiver<T>) {
 enum LinkMsg {
     // --- Read operations (oneshot reply) ---
     Snapshot(Reply<Result<LinkSnapshot, LinkGone>>),
-    Status(Reply<u8>),
-    IsActive(Reply<bool>),
-    IsAlive(Reply<bool>),
     NoDataFor(Reply<Result<u64, LinkGone>>),
     RemoteIdentity(Reply<Result<Option<Identity>, LinkGone>>),
     DestinationHash(Reply<Result<Vec<u8>, LinkGone>>),
@@ -312,7 +308,7 @@ impl LinkHandle {
     /// A handle with no actor behind it, for unit tests that drive a `Link`
     /// directly and only need callbacks to have *something* to hold.
     #[cfg(test)]
-    pub(crate) fn from_parts_for_test(tx: mpsc::Sender<LinkMsg>, link_id: Vec<u8>) -> Self {
+    fn from_parts_for_test(tx: mpsc::Sender<LinkMsg>, link_id: Vec<u8>) -> Self {
         LinkHandle {
             tx,
             id: Arc::new(Mutex::new(link_id)),
@@ -1014,9 +1010,6 @@ fn actor_handle_message(link: &mut Link, rx: &mpsc::Receiver<LinkMsg>, self_hand
                 last_inbound: link.last_inbound,
             }));
         }
-        LinkMsg::Status(reply) => { let _ = reply.send(link.status); }
-        LinkMsg::IsActive(reply) => { let _ = reply.send(link.state == STATE_ACTIVE); }
-        LinkMsg::IsAlive(reply) => { let _ = reply.send(link.state != STATE_CLOSED); }
         LinkMsg::NoDataFor(reply) => { let _ = reply.send(Ok(link.no_data_for())); }
         LinkMsg::RemoteIdentity(reply) => {
             let ri = link.remote_identity.lock().ok().and_then(|r| r.clone());
@@ -1669,6 +1662,7 @@ pub const STATE_CLOSED: u8 = 0x04;
 pub const REASON_TIMEOUT: u8 = 0x01;
 pub const REASON_INITIATOR_CLOSED: u8 = 0x02;
 pub const REASON_DESTINATION_CLOSED: u8 = 0x03;
+pub const REASON_STAMP_FAILURE: u8 = 0x04;
 
 // Resource acceptance strategies
 pub const ACCEPT_NONE: u8 = 0x00;
@@ -1684,8 +1678,8 @@ pub const MDU: usize = ((reticulum::MTU
     - reticulum::IFAC_MIN_SIZE
     - reticulum::HEADER_MINSIZE
     - identity::TOKEN_OVERHEAD)
-    / identity::AES128_BLOCKSIZE)
-    * identity::AES128_BLOCKSIZE
+    / identity::AES256_BLOCKSIZE)
+    * identity::AES256_BLOCKSIZE
     - 1;
 
 pub const ESTABLISHMENT_TIMEOUT_PER_HOP: f64 = reticulum::DEFAULT_PER_HOP_TIMEOUT;
@@ -1809,16 +1803,6 @@ pub struct LinkCallbacks {
     pub resource_concluded: Option<Arc<dyn Fn(Arc<Mutex<Resource>>) + Send + Sync>>,
     pub remote_identified: Option<Arc<dyn Fn(LinkHandle, Identity) + Send + Sync>>,
 }
-
-/// Python RNS wire format for a REQUEST packet payload:
-/// msgpack array [timestamp_f64, path_hash_16bytes, data_bytes]
-#[derive(Clone, Debug, Serialize, Deserialize)]
-struct RequestPayload(f64, serde_bytes::ByteBuf, serde_bytes::ByteBuf);
-
-/// Python RNS wire format for a RESPONSE packet payload:
-/// msgpack array [request_id_16bytes, response_bytes]
-#[derive(Clone, Debug, Serialize, Deserialize)]
-struct ResponsePayload(serde_bytes::ByteBuf, serde_bytes::ByteBuf);
 
 // RNS/Link.py RequestReceipt status values
 pub const REQUEST_FAILED: u8 = 0x00;
@@ -2082,6 +2066,11 @@ pub struct Link {
     /// Used by internal methods (teardown, handle_data_packet) that need
     /// to provide a LinkHandle to callbacks or Resource::accept().
     pub self_handle: Option<LinkHandle>,
+
+    // 1.6.2 link request stamp state
+    pub stamp_cost: Option<f64>,
+    pub stamp_status: Option<bool>,
+    pub stamp_job_id: Option<Vec<u8>>,
 }
 
 impl Link {
@@ -2186,6 +2175,9 @@ impl Clone for Link {
             channel: self.channel.clone(),
             early_packets: Vec::new(),
             self_handle: self.self_handle.clone(),
+            stamp_cost: self.stamp_cost,
+            stamp_status: self.stamp_status,
+            stamp_job_id: self.stamp_job_id.clone(),
         }
     }
 }
@@ -2207,8 +2199,41 @@ impl Link {
         let peer_pub_bytes = data[..ECPUBSIZE / 2].to_vec();         // X25519 (32 bytes)
         let peer_sig_pub_bytes = data[ECPUBSIZE / 2..ECPUBSIZE].to_vec(); // Ed25519 (32 bytes)
 
+        // RNS 1.6.2: Validate link request stamp embedded in ephemeral X25519 key
+        // over stamp_material = owner.hash || peer_sig_pub_bytes.
+        let mut stamp_material = [0u8; 48];
+        let material_slice: &[u8] = if owner.hash.len() == 16 && peer_sig_pub_bytes.len() == 32 {
+            stamp_material[..16].copy_from_slice(&owner.hash);
+            stamp_material[16..48].copy_from_slice(&peer_sig_pub_bytes);
+            &stamp_material
+        } else {
+            // Fallback for any non-standard hash length
+            return Err("Invalid owner destination hash length for link request stamp".to_string());
+        };
+        let lr_stamp_val = crate::stamps::stamp_value(material_slice, &peer_pub_bytes);
+        let required_cost = owner.get_link_cost();
+        if crate::transport::Transport::lr_stamps_enforced()
+            && !crate::stamps::stamp_valid(&peer_pub_bytes, required_cost, material_slice)
+        {
+            if let Some(ref iface_name) = packet.receiving_interface {
+                crate::transport::Transport::record_protocol_violation(
+                    iface_name,
+                    &format!(
+                        "Insufficient link request stamp value {:.2} (required {:.2})",
+                        lr_stamp_val, required_cost
+                    ),
+                );
+            }
+            return Err(format!(
+                "Insufficient link request stamp value {:.2} (required {:.2})",
+                lr_stamp_val, required_cost
+            ));
+        }
+
         // Create inbound link
         let mut link = Link::new_inbound(owner.clone())?;
+        link.stamp_cost = Some(lr_stamp_val);
+        link.stamp_status = Some(true);
         link.load_peer(peer_pub_bytes, peer_sig_pub_bytes)?;
 
         // Copy the destination's link_established callback to the link so it fires
@@ -2305,30 +2330,87 @@ impl Link {
             return Err("Cannot initiate inbound link".to_string());
         }
 
-        let mut x25519_private = [0u8; 32];
-        rand::rngs::OsRng.fill_bytes(&mut x25519_private);
-        let x25519_public = X25519PublicKey::from(&X25519PrivateKey::from(x25519_private));
+        let destination = self.destination.lock().map_err(|_| "Destination lock poisoned")?.clone();
+        let dest_hash = destination.hash.clone();
 
+        // Generate ephemeral Ed25519 signing keypair first so sig_pub_bytes is
+        // available as link request stamp material (RNS 1.6.2).
         let signing_identity = Identity::new(true);
         let signing_private = signing_identity.get_private_key()?;
         let signing_public = signing_identity.get_public_key()?;
         if signing_private.len() != 64 || signing_public.len() != 64 {
             return Err("Invalid generated key sizes for link initiation".to_string());
         }
+        let sig_pub_slice = &signing_public[32..64];
+
+        // Determine link request stamp cost (announced destination cost, or fallback LR_COST)
+        let mut target_cost = Identity::recall_link_cost(&dest_hash);
+        if target_cost.is_none() && crate::transport::Transport::always_stamp_lrs() {
+            target_cost = Some(crate::transport::Transport::lr_cost());
+        }
+        self.stamp_cost = target_cost;
+
+        let (x25519_private, x25519_public_bytes): ([u8; 32], [u8; 32]) =
+            if crate::transport::Transport::stamp_lrs() && target_cost.unwrap_or(0.0) > 0.0 {
+                let cost = target_cost.unwrap_or(0.0);
+                let mut stamp_material = Vec::with_capacity(dest_hash.len() + sig_pub_slice.len());
+                stamp_material.extend_from_slice(&dest_hash);
+                stamp_material.extend_from_slice(sig_pub_slice);
+                self.stamp_job_id = Some(stamp_material.clone());
+
+                let timeout_secs = crate::transport::Transport::link_stamp_timeout().max(0.02);
+                let res = crate::stamps::generate_stamped_key_with_options(
+                    &stamp_material,
+                    cost,
+                    Some(timeout_secs),
+                    None,
+                );
+                self.stamp_job_id = None;
+
+                match res {
+                    Some((prv, pub_b, _val, _rounds)) => {
+                        let verify_pub = X25519PublicKey::from(&X25519PrivateKey::from(prv));
+                        if verify_pub.as_bytes() != &pub_b {
+                            self.teardown_reason = REASON_STAMP_FAILURE;
+                            self.stamp_status = Some(false);
+                            self.state = STATE_CLOSED;
+                            self.status = STATE_CLOSED;
+                            self.link_closed();
+                            return Err("Stamped link request key mismatch".to_string());
+                        }
+                        self.stamp_status = Some(true);
+                        (prv, pub_b)
+                    }
+                    None => {
+                        self.teardown_reason = REASON_STAMP_FAILURE;
+                        self.stamp_status = Some(false);
+                        self.state = STATE_CLOSED;
+                        self.status = STATE_CLOSED;
+                        self.link_closed();
+                        return Err(format!(
+                            "Link request stamp generation failed or timed out for {}",
+                            crate::prettyhexrep(&dest_hash)
+                        ));
+                    }
+                }
+            } else {
+                let mut prv = [0u8; 32];
+                rand::rngs::OsRng.fill_bytes(&mut prv);
+                let pub_k = X25519PublicKey::from(&X25519PrivateKey::from(prv));
+                (prv, *pub_k.as_bytes())
+            };
 
         self.prv_bytes = Some(x25519_private.to_vec());
-        self.pub_bytes = Some(x25519_public.as_bytes().to_vec());
+        self.pub_bytes = Some(x25519_public_bytes.to_vec());
         self.sig_prv_bytes = Some(signing_private[32..64].to_vec());
-        self.sig_pub_bytes = Some(signing_public[32..64].to_vec());
+        self.sig_pub_bytes = Some(sig_pub_slice.to_vec());
 
-        let mut request_data = self.pub_bytes.clone().ok_or("Missing link public key")?;
-        request_data.extend_from_slice(&self.sig_pub_bytes.clone().ok_or("Missing link signing public key")?);
+        let mut request_data = Vec::with_capacity(ECPUBSIZE + LINK_MTU_SIZE);
+        request_data.extend_from_slice(&x25519_public_bytes);
+        request_data.extend_from_slice(sig_pub_slice);
         request_data.extend_from_slice(&signalling_bytes(reticulum::MTU, self.mode)?);
 
-        let destination = self.destination.lock().map_err(|_| "Destination lock poisoned")?.clone();
-
         // Calculate establishment timeout based on hops and first hop latency (matches Python Link.__init__)
-        let dest_hash = destination.hash.clone();
         let hops = crate::transport::Transport::hops_to(&dest_hash);
         let first_hop_timeout = if let Some(ret) = reticulum::Reticulum::get_instance() {
             if let Ok(ret_guard) = ret.lock() {
@@ -2455,6 +2537,9 @@ impl Link {
             channel: None,
             early_packets: Vec::new(),
             self_handle: None,
+            stamp_cost: None,
+            stamp_status: None,
+            stamp_job_id: None,
         })
     }
     
@@ -2531,6 +2616,9 @@ impl Link {
             channel: None,
             early_packets: Vec::new(),
             self_handle: None,
+            stamp_cost: None,
+            stamp_status: None,
+            stamp_job_id: None,
         })
     }
     
@@ -3001,7 +3089,7 @@ impl Link {
             crate::log(&format!("[LINK] draining {} early packet(s) on link={}",
                 queued.len(), crate::hexrep(&self.link_id, false)),
                 crate::LOG_NOTICE, false, false);
-            for (plaintext, packet) in &queued {
+            for (_plaintext, packet) in &queued {
                 let _ = self.prove_packet(packet);
             }
             // Fire callbacks outside the tight loop so prove_packet
@@ -3058,7 +3146,7 @@ impl Link {
     
     /// Update MDU based on MTU
     pub fn update_mdu(&mut self) {
-        self.mdu = ((self.mtu - reticulum::IFAC_MIN_SIZE - reticulum::HEADER_MINSIZE - identity::TOKEN_OVERHEAD) / identity::AES128_BLOCKSIZE) * identity::AES128_BLOCKSIZE - 1;
+        self.mdu = ((self.mtu - reticulum::IFAC_MIN_SIZE - reticulum::HEADER_MINSIZE - identity::TOKEN_OVERHEAD) / identity::AES256_BLOCKSIZE) * identity::AES256_BLOCKSIZE - 1;
     }
     
     /// Get MTU if link is active
@@ -3191,9 +3279,13 @@ impl Link {
         self.state = STATE_CLOSED;
         self.status = STATE_CLOSED;
         // RNS/Link.py teardown(): the side that closes names itself. A
-        // timeout has already set REASON_TIMEOUT before reaching here.
-        if self.teardown_reason != REASON_TIMEOUT {
+        // timeout or stamp failure has already set its teardown_reason.
+        if self.teardown_reason != REASON_TIMEOUT && self.teardown_reason != REASON_STAMP_FAILURE {
             self.teardown_reason = if self.initiator { REASON_INITIATOR_CLOSED } else { REASON_DESTINATION_CLOSED };
+        }
+        if let Some(ref job_id) = self.stamp_job_id {
+            crate::stamps::cancel_work(job_id);
+            self.stamp_status = Some(false);
         }
         unregister_runtime_link(&self.link_id);
         // Immediately remove the transport relay entry instead of waiting for
@@ -4999,6 +5091,9 @@ impl Link {
         }
 
         self.update_keepalive();
+        if let Ok(dest) = self.destination.lock() {
+            crate::transport::Transport::mark_path_responsive(&dest.hash);
+        }
 
         crate::log(&format!("Link activated {} rtt={:.3}s keepalive={:.0}s attached_interface={:?}", crate::hexrep(&self.link_id, false), self.rtt.unwrap_or(0.0), self.keepalive, self.attached_interface), crate::LOG_NOTICE, false, false);
 
@@ -6797,7 +6892,7 @@ mod tests {
         // accepted Resource starts its own watchdog, which would conclude it
         // on this actor-less test link whether the link cancelled it or not.
         let context = link.resource_link_context();
-        let mut in_flight = |hash_byte: u8, initiator: bool| -> Arc<Mutex<Resource>> {
+        let in_flight = |hash_byte: u8, initiator: bool| -> Arc<Mutex<Resource>> {
             let mut resource = Resource::new_internal(
                 None, link.self_handle.clone().unwrap(), None, false,
                 crate::resource::AutoCompressOption::Disabled,

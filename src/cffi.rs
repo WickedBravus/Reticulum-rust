@@ -876,3 +876,106 @@ pub extern "C" fn rns_rnode_iface_deregister(handle: u64) -> i32 {
         }
     }
 }
+
+// =========================================================================
+// RNS 1.6.2 Network Stamp, Filter & Version FFI hooks (additive)
+// =========================================================================
+
+/// Return the RNS protocol version string (e.g. "1.6.2").
+/// Caller must free with [`rns_free_string`].
+#[no_mangle]
+pub extern "C" fn rns_version() -> *mut c_char {
+    string_to_cstr(crate::version::VERSION)
+}
+
+/// Enable or disable network stamp enforcement (announces, PRs, LRs).
+#[no_mangle]
+pub extern "C" fn rns_stamps_set_enforced(enforced: i32) {
+    let flag = enforced != 0;
+    crate::transport::Transport::set_stamps_enforced(flag);
+    crate::transport::Transport::set_lr_stamps_enforced(flag);
+}
+
+/// Query whether network stamp enforcement is currently enabled (1 = yes, 0 = no).
+#[no_mangle]
+pub extern "C" fn rns_stamps_get_enforced() -> i32 {
+    if crate::transport::Transport::stamps_enforced() { 1 } else { 0 }
+}
+
+/// Configure global stamp cost/value parameters (negative values keep existing setting).
+#[no_mangle]
+pub extern "C" fn rns_stamps_set_costs(
+    destination_cost: f64,
+    destination_value: f64,
+    pr_cost: f64,
+    pr_value: f64,
+    lr_cost: f64,
+) {
+    if destination_cost >= 0.0 {
+        crate::transport::Transport::set_destination_cost(destination_cost);
+    }
+    if destination_value >= 0.0 {
+        crate::transport::Transport::set_destination_value(destination_value);
+    }
+    if pr_cost >= 0.0 {
+        crate::transport::Transport::set_pr_cost(pr_cost);
+    }
+    if pr_value >= 0.0 {
+        crate::transport::Transport::set_pr_value(pr_value);
+    }
+    if lr_cost >= 0.0 {
+        crate::transport::Transport::set_lr_cost(lr_cost);
+    }
+}
+
+/// Recall the verified destination stamp value for a destination hash.
+/// Returns a negative value (-1.0) if unknown.
+#[no_mangle]
+pub extern "C" fn rns_identity_recall_stamp_value(dest_hash: *const u8, len: u32) -> f64 {
+    let h = slice_from_raw(dest_hash, len);
+    crate::identity::Identity::recall_stamp_value(&h).unwrap_or(-1.0)
+}
+
+/// Recall the announced link request stamp cost for a destination hash.
+/// Returns a negative value (-1.0) if none was announced or destination is unknown.
+#[no_mangle]
+pub extern "C" fn rns_identity_recall_link_cost(dest_hash: *const u8, len: u32) -> f64 {
+    let h = slice_from_raw(dest_hash, len);
+    crate::identity::Identity::recall_link_cost(&h).unwrap_or(-1.0)
+}
+
+/// Set the global hop limiter (`0..=128`).
+#[no_mangle]
+pub extern "C" fn rns_transport_set_hop_limiter(limit: u8) {
+    crate::transport::Transport::set_hop_limiter(limit);
+}
+
+/// Block announces matching a destination full name (e.g. `"lxmf.delivery"`) or 20-char hex name hash.
+/// Returns 1 on success, 0 if invalid.
+#[no_mangle]
+pub extern "C" fn rns_transport_block_destination_type(entry: *const c_char) -> i32 {
+    let s = unsafe { cstr_to_string(entry) };
+    if crate::transport::Transport::block_destination_type(&s) { 1 } else { 0 }
+}
+
+/// Allow announces matching a destination full name or 20-char hex name hash when `required_only` is active.
+/// Returns 1 on success, 0 if invalid.
+#[no_mangle]
+pub extern "C" fn rns_transport_allow_destination_type(entry: *const c_char) -> i32 {
+    let s = unsafe { cstr_to_string(entry) };
+    if crate::transport::Transport::allow_destination_type(&s) { 1 } else { 0 }
+}
+
+/// Cap parallel stamp-generation worker threads globally (`0` = auto / CPU count).
+/// Useful on mobile/iOS (e.g. Low Power Mode or Network Extension) and Raspberry Pi.
+#[no_mangle]
+pub extern "C" fn rns_stamps_set_max_workers(max_workers: u32) {
+    let opt = if max_workers == 0 {
+        None
+    } else {
+        Some(max_workers as usize)
+    };
+    crate::stamps::set_max_workers(opt);
+}
+
+

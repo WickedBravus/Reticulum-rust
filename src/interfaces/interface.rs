@@ -117,6 +117,18 @@ pub struct Interface {
     pub discovery_frequency: Option<u64>,
     pub discovery_bandwidth: Option<u32>,
     pub discovery_modulation: Option<String>,
+
+    // RNS 1.6.2 per-interface stamp costs, hop limiter, and violation counters
+    pub hop_limiter: Option<u8>,
+    pub destination_cost: Option<f64>,
+    pub pr_cost: Option<f64>,
+    pub protocol_violations: u64,
+    pub ifac_violations: u64,
+    pub packet_filter_hits: u64,
+    pub hop_limiter_hits: u64,
+    pub afrxc: u64,
+    pub frxb: u64,
+    pub ftxb: u64,
 }
 
 #[derive(Clone)]
@@ -130,7 +142,7 @@ impl Interface {
     // Constants
     pub const IA_FREQ_SAMPLES: usize = 6;
     pub const OA_FREQ_SAMPLES: usize = 6;
-    pub const MAX_HELD_ANNOUNCES: usize = 256;
+    pub const MAX_HELD_ANNOUNCES: usize = 64;
     pub const IC_NEW_TIME: f64 = 2.0 * 60.0 * 60.0; // 2 hours
     pub const IC_BURST_FREQ_NEW: f64 = 3.5;
     pub const IC_BURST_FREQ: f64 = 12.0;
@@ -207,6 +219,16 @@ impl Interface {
             discovery_frequency: None,
             discovery_bandwidth: None,
             discovery_modulation: None,
+            hop_limiter: None,
+            destination_cost: None,
+            pr_cost: None,
+            protocol_violations: 0,
+            ifac_violations: 0,
+            packet_filter_hits: 0,
+            hop_limiter_hits: 0,
+            afrxc: 0,
+            frxb: 0,
+            ftxb: 0,
         }
     }
 

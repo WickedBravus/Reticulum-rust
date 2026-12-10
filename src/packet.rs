@@ -10,8 +10,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 pub const MDU: usize = reticulum::MDU;
 
 pub const ENCRYPTED_MDU: usize = ((reticulum::MDU - crate::identity::TOKEN_OVERHEAD - crate::identity::KEYSIZE / 16)
-    / crate::identity::AES128_BLOCKSIZE)
-    * crate::identity::AES128_BLOCKSIZE
+    / crate::identity::AES256_BLOCKSIZE)
+    * crate::identity::AES256_BLOCKSIZE
     - 1;
 
 pub const PLAIN_MDU: usize = MDU;
@@ -83,6 +83,8 @@ pub struct Packet {
     pub destination_hash: Option<Vec<u8>>,
     pub destination_type: Option<DestinationType>,
     pub map_hash: Option<Vec<u8>>,
+    /// Interfaces that already delivered this announce and should be skipped on rebroadcast (RNS 1.6.2).
+    pub blocked_interfaces: Vec<String>,
 }
 
 impl Packet {
@@ -135,6 +137,7 @@ impl Packet {
                 destination_hash: None,
                 destination_type: Some(dest.dest_type),
                 map_hash: None,
+                blocked_interfaces: Vec::new(),
             };
             packet.flags = packet.get_packed_flags();
             packet
@@ -170,6 +173,7 @@ impl Packet {
                 destination_hash: None,
                 destination_type: None,
                 map_hash: None,
+                blocked_interfaces: Vec::new(),
             }
         }
     }
@@ -242,6 +246,19 @@ impl Packet {
 
         if raw.len() > self.mtu {
             return Err(format!("Packet size of {} exceeds MTU of {} bytes", raw.len(), self.mtu));
+        }
+        // RNS 1.6.2 Packet.py: HEADER_1 announces will have a 16-byte transport_id inserted
+        // when converted to HEADER_2 by intermediate transport nodes.
+        if self.packet_type == ANNOUNCE
+            && self.header_type == HEADER_1
+            && raw.len() + (reticulum::TRUNCATED_HASHLENGTH / 8) > self.mtu
+        {
+            return Err(format!(
+                "Announce packet size of {} (+ {} transport header bytes) exceeds MTU of {} bytes",
+                raw.len(),
+                reticulum::TRUNCATED_HASHLENGTH / 8,
+                self.mtu
+            ));
         }
 
         self.raw = raw;
