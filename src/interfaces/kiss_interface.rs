@@ -373,7 +373,7 @@ impl KissInterface {
             RnsTransport::set_interface_online(name, false);
         }
         {
-            let mut iface_guard = iface.lock().unwrap();
+            let iface_guard = iface.lock().unwrap();
             log(
                 "A serial port error occurred, the interface is now offline.",
                 crate::LOG_ERROR,

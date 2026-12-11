@@ -612,10 +612,6 @@ impl CallbackConnection {
 	fn close(&self) {
 		*self.connected.lock().unwrap() = false;
 	}
-
-	fn connected(&self) -> bool {
-		*self.connected.lock().unwrap()
-	}
 }
 
 /// Connection type for RNode
